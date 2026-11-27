@@ -14,15 +14,19 @@ from typing import Dict, List, Optional, Tuple
 
 from config import RESULTS_DIR
 from report_generator import render_table
-from results_store import REPORT_CSV, list_runs, read_latest, resolve_run
+from results_store import TAP_FULL_CSV, list_runs, read_latest, resolve_run
 
 
 def _load_rows(run_dir: str) -> Dict[Tuple[str, str], Dict[str, str]]:
     rows: Dict[Tuple[str, str], Dict[str, str]] = {}
-    with open(os.path.join(run_dir, REPORT_CSV), "r", encoding="utf-8", newline="") as handle:
-        for row in csv.DictReader(handle):
-            if row.get("execution_mode") == "stream_pool":
-                rows[(row["tap_name"], row["worker_count"])] = row
+    for name in sorted(os.listdir(run_dir)):
+        path = os.path.join(run_dir, name, TAP_FULL_CSV)
+        if not os.path.isfile(path):
+            continue
+        with open(path, "r", encoding="utf-8", newline="") as handle:
+            for row in csv.DictReader(handle):
+                if row.get("execution_mode") == "stream_pool":
+                    rows[(row["tap_name"], row["worker_count"])] = row
     return rows
 
 

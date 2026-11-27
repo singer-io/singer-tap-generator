@@ -1,6 +1,6 @@
 {
   "_comment": "Central benchmark configuration. Command-line arguments override these values (see README, section 5). Keys starting with '_' are ignored.",
-  "workers": [1, 2, 3, 4],
+  "workers": [1, 2, 4, 6, 8, 10],
   "enabled_taps": [
     "tap-jira",
     "tap-oracle-fusion",
@@ -21,17 +21,9 @@
   "schedule_order": "longest_first",
   "default_record_limit": null,
   "tap_record_limits": {
-    "tap-oracle-fusion": 200,
-    "tap-activecampaign": 500,
-    "tap-chargify": 300
+    "tap-oracle-fusion": 200
   },
   "stream_record_limits": {
-    "tap-jira": {
-      "issues": 1000
-    },
-    "tap-activecampaign": {
-      "contacts": 500
-    }
   },
   "max_streams": null,
   "tap_max_streams": {

@@ -279,7 +279,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", default=DEFAULT_CONFIG_PATH, help="benchmark_config.json path")
     parser.add_argument("--registry", default=None, help="tap_registry.json path")
     parser.add_argument("--workers", nargs="+", type=int, help="worker counts, e.g. 1 2 3 4 (1 is always added)")
-    parser.add_argument("--taps", nargs="+", help="tap names to run (default: enabled_taps from the config)")
+    parser.add_argument("--taps", "--tap", dest="taps", nargs="+",
+                        help="tap names to run, e.g. --tap jira or --taps tap-jira tap-chargify "
+                             "(default: enabled_taps from the config)")
     parser.add_argument("--record-limit", type=int, metavar="N",
                         help="uniform per-stream record limit; overrides every record limit in the config file")
     parser.add_argument("--no-record-limit", action="store_true", help="disable all config-file record limits")

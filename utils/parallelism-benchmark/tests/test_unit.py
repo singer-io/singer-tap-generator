@@ -21,8 +21,10 @@ from metrics import (COMPLETED, COMPLETED_WITH_LIMIT, FAILED, PARTIAL, RunResult
                      summarize_events)
 from output_merger import merge_unit_outputs  # noqa: E402
 from report_generator import CSV_COLUMNS, TapSection, render_table, write_csv, write_stream_csv  # noqa: E402
+from management_report import (COLUMNS, CONFIGURED, CSV_COLUMN_NAMES, DERIVED, LABEL, MEASURED, log_folder_name,  # noqa: E402
+                               management_lines, write_columns_doc, write_management_csv)
 from results_store import list_runs, read_latest, resolve_run, write_latest, create_run_dir  # noqa: E402
-from tap_registry import TapSpec, parse_sync_command  # noqa: E402
+from tap_registry import RegistryError, TapSpec, parse_sync_command, resolve_tap_name  # noqa: E402
 
 
 # ----------------------------------------------------------------------------- helpers
@@ -214,10 +216,37 @@ def test_summarize_events_counts():
         {"ev": "http", "ts": 102.0, "dur": 0.5, "status": 429, "rate_headers": {"retry-after": "3"}},
         {"ev": "http", "ts": 103.0, "dur": 0.5, "status": 503},
         {"ev": "http", "ts": 104.0, "dur": 9.0, "status": None, "exc": "ReadTimeout"},
-        {"ev": "retry", "ts": 104.1}]
+        {"ev": "retry", "ts": 104.1, "msg": "Backing off get(...) for 1.5s (HTTPError)"},
+        {"ev": "retry", "ts": 104.2, "msg": "Backing off get(...) for 2.0s (HTTPError)"},
+        {"ev": "process_end", "ts": 110.0, "exit_code": 0, "cpu_seconds": 1.25, "peak_memory_bytes": 52428800}]
     summary = summarize_events(events)
     assert (summary.requests, summary.http_429, summary.http_4xx, summary.http_5xx) == (4, 1, 1, 1)
-    assert summary.timeouts == 1 and summary.retries == 1 and summary.throttle_signals == 1
+    assert summary.timeouts == 1 and summary.retries == 2 and summary.throttle_signals == 1
+    assert summary.ok_requests == 1 and summary.max_request_seconds == 9.0
+    assert summary.retry_delay_seconds == 3.5 and summary.cpu_seconds == 1.25 and summary.peak_memory_bytes == 52428800
+    assert summarize_events([{"ev": "process_start", "ts": 1.0}]).cpu_seconds is None      # unavailable, not zero
+
+
+def test_run_metrics_new_api_and_resource_metrics():
+    first, second = _unit("a", 0, 10), _unit("b", 0, 10)
+    first.http = summarize_events([
+        {"ev": "process_start", "ts": 0}, {"ev": "http", "ts": 1, "dur": 0.2, "status": 200},
+        {"ev": "http", "ts": 2, "dur": 0.4, "status": 429}, {"ev": "retry", "ts": 2.1, "msg": "Backing off x for 2.5s"},
+        {"ev": "process_end", "ts": 10, "cpu_seconds": 4.0, "peak_memory_bytes": 104857600}])
+    second.http = summarize_events([{"ev": "process_start", "ts": 0},
+                                    {"ev": "process_end", "ts": 10, "cpu_seconds": 2.0, "peak_memory_bytes": 52428800}])
+    metrics = run_metrics(RunResult(tap_name="t", worker_count=2, started_ts=0, ended_ts=10, selected_streams=["a", "b"],
+                                    units=[first, second]))
+    assert (metrics["api_request_count"], metrics["api_successful_request_count"], metrics["api_failed_request_count"]) == (2, 1, 1)
+    assert metrics["api_avg_response_ms"] == 300.0 and metrics["api_max_response_ms"] == 400.0
+    assert metrics["retry_delay_seconds"] == 2.5 and metrics["cpu_seconds"] == 6.0
+    assert metrics["cpu_utilisation_percentage"] == 60.0 and metrics["peak_process_memory_mb"] == 100.0
+    assert metrics["estimated_peak_total_memory_mb"] == 150.0 and metrics["resource_units_measured"] == 2
+    assert metrics["worker_utilisation_percentage"] == 100.0 and metrics["worker_idle_seconds"] == 0.0
+    nothing = run_metrics(RunResult(tap_name="t", worker_count=1, started_ts=0, ended_ts=4, selected_streams=["a"],
+                                    units=[_unit("a", 0, 4)]))
+    assert nothing["cpu_seconds"] is None and nothing["peak_process_memory_mb"] is None     # not measured != 0
+    assert nothing["resource_units_measured"] == 0
 
 
 def test_run_metrics_statuses_and_limits():
@@ -492,6 +521,63 @@ def test_stream_sample_policy_precedence(tmp_path):
     assert StreamSamplePolicy(BenchmarkConfig()).resolve("tap-a") == (None, "all-streams")
     with pytest.raises(ConfigError, match=">= 1"):
         load_config(_args([], _write_config(tmp_path, {"tap_max_streams": {"tap-a": 0}})))
+
+
+def test_tap_short_names_and_tap_option_resolve_to_registry_names():
+    specs = {"tap-jira": _spec(), "tap-sap-success-factors": _spec(aliases=["tap-sap-success-factor"])}
+    assert resolve_tap_name(specs, "jira") == "tap-jira" and resolve_tap_name(specs, "tap-jira") == "tap-jira"
+    assert resolve_tap_name(specs, "sap_success_factors") == "tap-sap-success-factors"
+    assert resolve_tap_name(specs, "tap-sap-success-factor") == "tap-sap-success-factors"
+    with pytest.raises(RegistryError):
+        resolve_tap_name(specs, "nope")
+    assert build_arg_parser().parse_args(["--tap", "jira"]).taps == ["jira"]
+
+
+def test_worker_runner_reports_cpu_and_memory_of_its_process():
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "worker_support"))
+    import worker_runner  # noqa: E402  pylint: disable=import-outside-toplevel
+    usage = worker_runner._resource_usage()  # pylint: disable=protected-access
+    assert usage["cpu_seconds"] >= 0 and usage["peak_memory_bytes"] > 1024 * 1024
+
+
+def test_management_report_sections_flag_inconsistent_runs_and_unavailable_metrics():
+    from types import SimpleNamespace  # pylint: disable=import-outside-toplevel
+    section = TapSection(tap_name="tap-x", selected_streams=3)
+    section.decision = SimpleNamespace(recommended_workers=2, max_workers_without_rate_limit=4, max_workers_successfully_tested=4,
+                                       can_parallel="YES", evaluation_status="CONCLUSIVE", reasons=[], verdicts={})
+    for workers, seconds in ((1, 100.0), (2, 50.0), (4, 80.0)):
+        section.rows.append({"tap_name": "tap-x", "execution_mode": "stream_pool", "worker_count": workers,
+                             "effective_workers": workers, "execution_duration_seconds": seconds, "total_records": 100,
+                             "speedup": 100.0 / seconds if workers > 1 else None, "extraction_status": "SUCCESS",
+                             "rate_limit_encountered": "NO", "api_request_count": 10, "http_429_count": 0, "total_streams": 3,
+                             "retry_count": None, "cpu_seconds": None, "worker_count_safe": "YES"})
+    text = "\n".join(management_lines(section, {"run_id": "r", "started": "t"}))
+    for heading in ("1. EXECUTIVE SUMMARY", "2. BENCHMARK RESULTS TABLE", "3. IMPACT ANALYSIS", "4. RECOMMENDATION",
+                    "RECOMMENDED WORKER COUNT: 2", "PROVISIONAL", "Retries could not be measured",
+                    "CPU and memory could not be measured", "Configurations to avoid"):
+        assert heading in text, heading
+    assert "4 workers was slower than 2 workers" in text
+
+
+def test_management_csv_columns_are_unique_documented_and_unavailable_is_empty(tmp_path):
+    assert len(CSV_COLUMN_NAMES) == len(set(CSV_COLUMN_NAMES))
+    assert all(c.meaning and c.unit and c.kind in (MEASURED, DERIVED, CONFIGURED, LABEL) for c in COLUMNS)
+    section = TapSection(tap_name="tap-x")
+    section.rows.append({"tap_name": "tap-x", "worker_count": 1, "execution_mode": "stream_pool", "run_id": "r",
+                         "extraction_status": "PARTIAL", "execution_duration_seconds": 5.0, "api_request_count": 0,
+                         "api_failed_request_count": 0, "extraction_error_count": 1, "cpu_seconds": None})
+    section.rows.append({"tap_name": "tap-x", "worker_count": None, "execution_mode": "none", "extraction_status": "SKIPPED"})
+    path = tmp_path / "r.csv"
+    assert write_management_csv(str(path), section, has_logs=False) == 2
+    rows = list(csv.DictReader(open(path, encoding="utf-8")))
+    assert list(rows[0]) == CSV_COLUMN_NAMES
+    assert rows[0]["api_requests_total"] == "0" and rows[0]["cpu_time_seconds"] == ""      # zero vs unavailable
+    assert rows[0]["error_count"] == "1" and rows[0]["final_status"] == "PARTIAL_SUCCESS" and rows[0]["log_file"] == ""
+    assert rows[1]["final_status"] == "NOT_RUN" and rows[1]["worker_count"] == ""
+    write_columns_doc(str(tmp_path / "c.txt"))
+    doc = open(tmp_path / "c.txt", encoding="utf-8").read()
+    assert all("\n" + name + "\n" in doc for name in CSV_COLUMN_NAMES) and "UNAVAILABLE IS NOT ZERO" in doc
+    assert log_folder_name("tap-jira") == "logs_jira" and log_folder_name("tap-oracle-fusion") == "logs_oracle_fusion"
 
 
 def test_csv_puts_the_answer_columns_first():

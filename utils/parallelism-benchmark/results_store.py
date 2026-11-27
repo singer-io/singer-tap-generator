@@ -9,6 +9,8 @@ from config import utc_iso
 
 LATEST_FILE = "latest.json"
 REPORT_CSV = "parallelism_report.csv"
+TAP_FULL_CSV = "parallelism_report_full.csv"
+COMPARISON_CSV = "worker_comparison.csv"
 RUN_MARKER = "execution_summary.json"
 
 
@@ -17,6 +19,13 @@ def create_run_dir(results_dir: str, run_id: str) -> str:
     os.makedirs(results_dir, exist_ok=True)
     path = os.path.join(results_dir, run_id)
     os.makedirs(path)          # raises FileExistsError rather than overwrite
+    return path
+
+
+def tap_results_dir(run_dir: str, tap_name: str) -> str:
+    """``results/<run_id>/<tap>/``: every report and artifact of one tap lives here."""
+    path = os.path.join(run_dir, tap_name)
+    os.makedirs(path, exist_ok=True)
     return path
 
 

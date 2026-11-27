@@ -22,10 +22,14 @@ from executor import StreamScheduler, UnitExecutor, close_logger, make_run_logge
 from metrics import (COMPLETED, COMPLETED_WITH_LIMIT, FAILED, PARTIAL, RunResult, SKIPPED, TIMED_OUT,
                      build_stream_results, compare_records, compare_to_baseline, run_metrics, stream_outcomes)
 from output_merger import merge_unit_outputs
+from management_report import (COLUMNS_DOC, copy_run_logs, final_summary, write_columns_doc, write_management_csv)
 from probe import probe_environment
-from report_generator import (DECISION_SCOPE, TapSection, skipped_row, write_csv, write_error_csv,
-                              write_stream_csv, write_summary_json, write_txt)
-from results_store import (REPORT_CSV, RUN_MARKER, create_run_dir, write_latest)
+from report_generator import (DECISION_SCOPE, TapSection, skipped_row, write_comparison_csv, write_csv,
+                              write_error_csv, write_overview_csv, write_overview_txt, write_stream_csv,
+                              write_summary_json, write_tap_txt)
+from results_store import (COMPARISON_CSV, REPORT_CSV, RUN_MARKER, TAP_FULL_CSV, create_run_dir, tap_results_dir,
+                           write_latest)
+from worker_reports import write_worker_count_reports
 from tap_registry import (STATUS_READY, STATUS_ENV_ERROR, STATUS_INVALID_CONFIG, TapSpec, collect_secrets,
                           describe_environment, load_json_file, load_registry, parse_sync_command, preflight,
                           resolve_tap_name, RegistryError)
@@ -278,7 +282,7 @@ def benchmark_tap(spec: TapSpec, config: BenchmarkConfig, policy: RecordLimitPol
             return skip(STATUS_ENV_ERROR, reasons, BASIS_ENVIRONMENT)
         _console("[%s] environment OK (python %s, requests %s)" % (spec.name, probe.python, probe.requests_version))
 
-    tap_dir = os.path.join(run_dir, "artifacts", spec.name)
+    tap_dir = os.path.join(tap_results_dir(run_dir, spec.name), "artifacts")
     os.makedirs(tap_dir, exist_ok=True)
     try:
         catalog_source = run_discovery_into(spec, tap_dir, config.timeout_seconds) if pre.needs_discovery \
@@ -523,19 +527,32 @@ def main(argv: Optional[List[str]] = None) -> int:
         _console("interrupted - writing partial reports")
 
     finished = utc_iso()
-    csv_path = os.path.join(run_dir, REPORT_CSV)
-    write_csv(csv_path, sections)
-    stream_count = write_stream_csv(os.path.join(run_dir, "stream_level_results.csv"), sections)
-    error_count = write_error_csv(os.path.join(run_dir, "errors.csv"), sections)
+    stream_count = error_count = 0
+    for section in sections:
+        tap_folder = tap_results_dir(run_dir, section.tap_name)
+        copied_logs = copy_run_logs(tap_folder, section)
+        write_management_csv(os.path.join(tap_folder, REPORT_CSV), section, has_logs=bool(copied_logs))
+        write_columns_doc(os.path.join(tap_folder, COLUMNS_DOC))
+        write_csv(os.path.join(tap_folder, TAP_FULL_CSV), [section])
+        stream_count += write_stream_csv(os.path.join(tap_folder, "stream_level_results.csv"), [section])
+        error_count += write_error_csv(os.path.join(tap_folder, "errors.csv"), [section])
     meta = {"run_id": run_id, "started": started, "finished": finished, "interrupted": interrupted,
             "workers": config.workers, "timeout_seconds": config.timeout_seconds,
             "stream_timeout_seconds": config.effective_stream_timeout, "environment": describe_environment(),
             "configuration": config.public_dict(),
-            "files": {"consolidated_csv": REPORT_CSV, "stream_level_csv": "stream_level_results.csv",
-                      "errors_csv": "errors.csv", "report_txt": "parallelism_report.txt", "summary_json": RUN_MARKER,
-                      "artifacts_dir": "artifacts/", "logs_dir": _rel(os.path.join(config.logs_dir))},
+            "files": {"overview_csv": REPORT_CSV, "overview_txt": "parallelism_report.txt", "summary_json": RUN_MARKER,
+                      "worker_comparison_csv": COMPARISON_CSV, "per_tap_folder": "<tap name>/",
+                      "per_tap_files": ["parallelism_report.txt", REPORT_CSV, COLUMNS_DOC, "logs_<tap>/workers_<N>.log",
+                                        TAP_FULL_CSV, "workers_<N>/", "stream_level_results.csv", "errors.csv",
+                                        "artifacts/"],
+                      "logs_dir": _rel(os.path.join(config.logs_dir))},
             "stream_result_rows": stream_count, "error_events": error_count}
-    write_txt(os.path.join(run_dir, "parallelism_report.txt"), sections, meta)
+    for section in sections:
+        write_tap_txt(os.path.join(run_dir, section.tap_name, "parallelism_report.txt"), section, meta)
+        write_worker_count_reports(os.path.join(run_dir, section.tap_name), section, run_id)
+    write_overview_csv(os.path.join(run_dir, REPORT_CSV), sections)
+    write_comparison_csv(os.path.join(run_dir, COMPARISON_CSV), sections)
+    write_overview_txt(os.path.join(run_dir, "parallelism_report.txt"), sections, meta)
     with open(os.path.join(run_dir, "config_used.json"), "w", encoding="utf-8") as handle:
         json.dump(meta["configuration"], handle, indent=2)
     write_summary_json(os.path.join(run_dir, RUN_MARKER), meta, sections)
@@ -546,8 +563,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         write_latest(config.results_dir, run_id, "completed")
         _console("results/latest.json -> %s" % run_id)
     _console("Results folder : %s" % run_dir)
-    _console("  %s, parallelism_report.txt, stream_level_results.csv (%d rows), errors.csv (%d events), %s" % (
-        REPORT_CSV, stream_count, error_count, RUN_MARKER))
+    _console("  overview: %s, parallelism_report.txt; one folder per tap: %s (%d stream rows, %d error events); %s" % (
+        REPORT_CSV, ", ".join(s.tap_name for s in sections), stream_count, error_count, RUN_MARKER))
+    for section in sections:
+        if section.tap_name in extras:
+            continue
+        for line in final_summary(section, tap_results_dir(run_dir, section.tap_name)):
+            print(line, flush=True)
     return 130 if interrupted else 0
 
 

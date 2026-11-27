@@ -1,6 +1,7 @@
 """Data model and metric computation for benchmark runs."""
 from __future__ import annotations
 
+import re
 import statistics
 from collections import Counter
 from dataclasses import dataclass, field
@@ -43,8 +44,16 @@ class HttpSummary:
     process_start_ts: Optional[float] = None
     rate_limit_headers: Dict[str, str] = field(default_factory=dict)
     request_seconds: float = 0.0
+    ok_requests: int = 0                       # responses below 400 (no exception)
+    max_request_seconds: float = 0.0
+    retry_delay_seconds: float = 0.0           # sum of the waits announced by the tap's backoff ("Backing off ... for 1.2s")
+    cpu_seconds: Optional[float] = None        # CPU time of the tap process (None: not measured)
+    peak_memory_bytes: Optional[int] = None    # peak working set / max RSS of the tap process (None: not measured)
     measured: bool = False
     unavailable: bool = False
+
+
+_BACKOFF_WAIT = re.compile(r"\bfor (\d+(?:\.\d+)?)s\b")
 
 
 def summarize_events(events: List[Dict[str, Any]]) -> HttpSummary:
@@ -55,10 +64,18 @@ def summarize_events(events: List[Dict[str, Any]]) -> HttpSummary:
         if kind == "process_start":
             summary.measured = True
             summary.process_start_ts = event.get("ts")
+        elif kind in ("process_end", "limit_stop"):
+            if event.get("cpu_seconds") is not None:
+                summary.cpu_seconds = float(event["cpu_seconds"])
+            if event.get("peak_memory_bytes") is not None:
+                summary.peak_memory_bytes = int(event["peak_memory_bytes"])
         elif kind == "http_unavailable":
             summary.unavailable = True
         elif kind == "retry":
             summary.retries += 1
+            wait = _BACKOFF_WAIT.search(str(event.get("msg") or ""))
+            if wait:
+                summary.retry_delay_seconds += float(wait.group(1))
         elif kind == "giveup":
             summary.giveups += 1
         elif kind == "http":
@@ -70,8 +87,11 @@ def summarize_events(events: List[Dict[str, Any]]) -> HttpSummary:
                 end = ts + (event.get("dur") or 0)
                 summary.last_request_ts = end if summary.last_request_ts is None else max(summary.last_request_ts, end)
             summary.request_seconds += event.get("dur") or 0
+            summary.max_request_seconds = max(summary.max_request_seconds, event.get("dur") or 0)
             status = event.get("status")
             exc = event.get("exc")
+            if not exc and status is not None and status < 400:
+                summary.ok_requests += 1
             if exc:
                 statuses["EXC:" + exc] += 1
                 if "timeout" in exc.lower() or "timed out" in exc.lower():
@@ -366,6 +386,16 @@ def run_metrics(run: RunResult) -> Dict[str, Any]:
     extraction_errors = sum(1 for e in run.errors if e.source == "process" and e.category in (EXTRACTION_ERROR, UNKNOWN))
     timed_out_units = sum(1 for u in ran if u.status == TIMED_OUT)
 
+    requests_total = total("requests")
+    ok_requests = total("ok_requests")
+    request_seconds = sum(h.request_seconds for h in http) if http_measured else None
+    resource_units = [h for h in http if h.cpu_seconds is not None and h.peak_memory_bytes is not None]
+    peaks = sorted((h.peak_memory_bytes for h in resource_units), reverse=True)
+    concurrent = max(1, conc["max"])
+    busy_total = conc["total_busy"]
+    capacity = (min(run.worker_count, len(units)) * wall) if (wall and units and run.mode == "stream_pool") else None
+    cpu_total = round(sum(h.cpu_seconds for h in resource_units), 3) if resource_units else None
+
     # Rate limiting: HTTP-level signals (429 / Retry-After on errors / exhausted quota header), rate-limit wording in
     # the tap's logs, or a stream that failed because of it. UNKNOWN when HTTP could not be measured and nothing else shows it.
     log_mentions = sum(u.throttle_log_mentions for u in ran)
@@ -428,6 +458,22 @@ def run_metrics(run: RunResult) -> Dict[str, Any]:
         "record_limit": run.record_limit_text,
         "throughput_records_per_second": round(records / wall, 3) if (records is not None and wall) else None,
         "api_request_count": total("requests"),
+        "api_successful_request_count": ok_requests,
+        "api_failed_request_count": (requests_total - ok_requests) if requests_total is not None else None,
+        "api_avg_response_ms": (round(1000.0 * request_seconds / requests_total, 1)
+                                if request_seconds is not None and requests_total else None),
+        "api_max_response_ms": (round(1000.0 * max(h.max_request_seconds for h in http), 1)
+                                if http_measured and requests_total else None),
+        "retry_delay_seconds": round(sum(h.retry_delay_seconds for h in http), 3) if http_measured else None,
+        "cpu_seconds": cpu_total,
+        "cpu_utilisation_percentage": round(100.0 * cpu_total / wall, 1) if cpu_total is not None and wall else None,
+        "peak_process_memory_mb": round(peaks[0] / 1048576.0, 1) if peaks else None,
+        "estimated_peak_total_memory_mb": round(sum(peaks[:concurrent]) / 1048576.0, 1) if peaks else None,
+        "resource_units_measured": len(resource_units),
+        "resource_units_total": len(ran),
+        "worker_utilisation_percentage": round(min(100.0, 100.0 * busy_total / capacity), 1) if capacity else None,
+        "worker_idle_seconds": round(max(0.0, capacity - busy_total), 1) if capacity else None,
+        "records_in_failed_streams": sum(u.records for u in ran if u.status in (FAILED, TIMED_OUT)) if ran else None,
         "http_429_count": total("http_429"),
         "throttling_count": total("throttle_signals"),
         "retry_count": total("retries"),

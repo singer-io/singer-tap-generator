@@ -16,9 +16,12 @@ sys.path.insert(0, os.path.dirname(HERE))
 
 import benchmark  # noqa: E402
 import compare_runs  # noqa: E402
+from management_report import CSV_COLUMN_NAMES  # noqa: E402
 
 SECRET_PASSWORD = "FAKE-TEST-PASSWORD-not-a-secret"
 SECRET_TOKEN = "FAKE-TEST-TOKEN-not-a-secret"
+FULL = "parallelism_report_full.csv"               # every measured value; one folder per tap holds the reports
+TAP = "fake-tap"
 
 
 class FakeApi:
@@ -184,11 +187,13 @@ def test_full_workflow_yes_artifacts_and_no_tap_changes(tmp_path, api):
     assert env.run("--workers", "1", "2", "--taps", "fake", "bad-tap", run_id="2026-01-01_00-00-00") == 0
     assert _hash_tree(str(env.repo)) == before              # existing tap files untouched
     run_dir = env.results / "2026-01-01_00-00-00"
-    for name in ("parallelism_report.csv", "parallelism_report.txt", "stream_level_results.csv", "errors.csv",
-                 "execution_summary.json", "config_used.json"):
+    for name in ("parallelism_report.csv", "parallelism_report.txt", "execution_summary.json", "config_used.json"):
         assert (run_dir / name).is_file(), name
-    rows = env.rows(run_dir / "parallelism_report.csv")
-    with open(run_dir / "parallelism_report.csv", encoding="utf-8") as handle:
+    for tap in ("fake-tap", "bad-tap"):                 # one folder per tap, skipped taps included
+        for name in ("parallelism_report.csv", "parallelism_report.txt", FULL, "stream_level_results.csv", "errors.csv"):
+            assert (run_dir / tap / name).is_file(), (tap, name)
+    rows = env.rows(run_dir / "fake-tap" / FULL) + env.rows(run_dir / "bad-tap" / FULL)
+    with open(run_dir / "fake-tap" / FULL, encoding="utf-8") as handle:
         header = handle.readline().strip().split(",")
     assert header[:9] == ["tap_name", "can_parallel_extraction_be_done", "max_workers_successfully_tested",
                           "max_recommended_workers_without_rate_limit", "worker_count", "rate_limit_encountered",
@@ -209,7 +214,19 @@ def test_full_workflow_yes_artifacts_and_no_tap_changes(tmp_path, api):
     bad = [r for r in rows if r["tap_name"] == "bad-tap"][0]
     assert bad["benchmark_status"] == "SKIPPED_INVALID_CONFIG" and bad["can_parallel_extraction_be_done"] == "NO"
 
-    streams = env.rows(run_dir / "stream_level_results.csv")
+    # the spreadsheet-friendly comparison uses plain column names and plain words
+    friendly = [r for r in env.rows(run_dir / "worker_comparison.csv") if r["Tap"] == "fake-tap"]
+    assert [r["Workers requested"] for r in friendly] == ["1", "2"]
+    assert friendly[0]["Safe to use this worker count?"] == "Baseline" and friendly[0]["Faster than 1 worker (x)"] == "1.0"
+    assert friendly[1]["Can this tap run in parallel?"] == "YES" and friendly[1]["Recommended?"] == "YES - best choice"
+    assert friendly[1]["Safe to use this worker count?"] == "Yes" and "faster than 1 worker" in friendly[1]["What this means"]
+    assert friendly[1]["Result"] == "Success - all streams extracted" and friendly[1]["Rate limited?"] == "No"
+    overview = {r["Tap"]: r for r in env.rows(run_dir / "parallelism_report.csv")}
+    assert overview["fake-tap"]["Can this tap run in parallel?"] == "YES"
+    assert overview["fake-tap"]["Recommended number of workers"] == "2" and overview["fake-tap"]["Details folder"] == "fake-tap/"
+    assert overview["bad-tap"]["Can this tap run in parallel?"] == "NOT TESTED"
+
+    streams = env.rows(run_dir / "fake-tap" / "stream_level_results.csv")
     assert {r["stream_name"] for r in streams} == {"a", "a_child", "b", "c", "d", "leaky"}
     assert any(r["overlapped_with_other_stream"] == "YES" for r in streams if r["worker_count"] == "2")
     assert all(r["overlapped_with_other_stream"] == "NO" for r in streams if r["worker_count"] == "1")
@@ -217,15 +234,59 @@ def test_full_workflow_yes_artifacts_and_no_tap_changes(tmp_path, api):
     summary = json.loads((run_dir / "execution_summary.json").read_text())
     assert summary["totals"]["taps_parallel_yes"] == 1 and summary["totals"]["taps_skipped"] == 1
     assert json.loads((env.results / "latest.json").read_text())["run_id"] == "2026-01-01_00-00-00"
-    merged = run_dir / "artifacts" / "fake-tap" / "workers_2" / "_output_workers_2.jsonl"
+    merged = run_dir / "fake-tap" / "artifacts" / "workers_2" / "_output_workers_2.jsonl"
     types = [json.loads(line)["type"] for line in merged.read_text().splitlines()]
     assert types.count("RECORD") == 30 * 2 + 20 + 50 + 10 + 10        # a + a_child, b, c, d, leaky
     log = (env.logs / "fake-tap" / "2026-01-01_00-00-00" / "workers_2.log").read_text()
     assert "[TIMELINE]" in log and "[WORKER-2] START" in log and "max_observed=2" in log
-    txt = (run_dir / "parallelism_report.txt").read_text()
-    assert "Can Parallel Extraction Be Done? YES" in txt and "Recommended worker count                 : 2" in txt
-    assert "Max workers successfully tested          : 2" in txt
-    assert "SKIPPED_INVALID_CONFIG" in txt and "D. REASONS FOR NO DECISIONS" in txt
+    txt = (run_dir / "fake-tap" / "parallelism_report.txt").read_text()
+    assert "EXECUTIVE SUMMARY" in txt and "YES - parallel extraction works. Use 2 workers" in txt
+    assert "Recommended number of workers         : 2" in txt and "Most workers that worked              : 2" in txt
+    assert "<== BEST" in txt and "TECHNICAL DETAILS" in txt and "None: no failed streams" in txt
+    overview_txt = (run_dir / "parallelism_report.txt").read_text()
+    assert "OVERVIEW OF ALL TAPS" in overview_txt and "RESULT PER TAP" in overview_txt and "fake-tap/" in overview_txt
+    assert "NOT TESTED" in overview_txt and "invalid on purpose" in overview_txt
+    assert "NOT TESTED" in (run_dir / "bad-tap" / "parallelism_report.txt").read_text()
+
+    # management deliverables: executive sections, CSV (one row per worker count), column dictionary, logs_<tap>/
+    for heading in ("1. EXECUTIVE SUMMARY", "2. BENCHMARK RESULTS TABLE", "3. IMPACT ANALYSIS", "4. RECOMMENDATION",
+                    "RECOMMENDED WORKER COUNT: 2", "Table 1 - time, throughput", "Table 2 - API behaviour",
+                    "Table 1 - speed", "Table 2 - rate limits", "INSIGHTS", "Rate limits: none seen"):
+        assert heading in txt, heading
+    management = env.rows(run_dir / "fake-tap" / "parallelism_report.csv")
+    assert [r["worker_count"] for r in management] == ["1", "2"]
+    assert list(management[0]) == CSV_COLUMN_NAMES
+    assert management[0]["run_id"] == "2026-01-01_00-00-00" and management[0]["final_status"] == "SUCCESS"
+    assert management[1]["recommended"] == "YES" and management[0]["recommended"] == "NO"
+    assert int(management[1]["api_requests_total"]) > 0 and management[1]["http_429_count"] == "0"
+    assert management[1]["failed_records"] == "" and management[1]["log_file"] == "logs_fake_tap/workers_2.log"
+    assert float(management[1]["speedup_vs_1_worker"]) > 1.0 and management[0]["speedup_vs_1_worker"] == "1.0"
+    assert (run_dir / "fake-tap" / "logs_fake_tap" / "workers_1.log").is_file()
+    assert "[WORKER-2] START" in (run_dir / "fake-tap" / "logs_fake_tap" / "workers_2.log").read_text()
+    columns_doc = (run_dir / "fake-tap" / "parallelism_report_columns.txt").read_text()
+    assert all(("\n" + name + "\n") in columns_doc for name in CSV_COLUMN_NAMES)
+    assert "UNAVAILABLE IS NOT ZERO" in columns_doc
+    assert "COMPARISON BY NUMBER OF WORKERS (every tested tap)" in overview_txt
+    comparison = env.rows(run_dir / "worker_comparison.csv")
+    assert [(r["Tap"], r["Workers requested"]) for r in comparison] == [("fake-tap", "1"), ("fake-tap", "2"), ("bad-tap", "")]
+    assert int(comparison[1]["Requests sent"]) > 0 and comparison[1]["HTTP 429 responses"] == "0"
+
+    # one folder per worker count with its own report and logs, including one log per worker
+    for workers in (1, 2):
+        folder = run_dir / "fake-tap" / ("workers_%d" % workers)
+        for name in ("report.txt", "streams.csv", "errors.csv", "logs/run.log", "logs/worker_1.log"):
+            assert (folder / name).is_file(), (workers, name)
+        report = (folder / "report.txt").read_text()
+        for heading in ("WORKER COUNT REPORT", "KEY NUMBERS FOR THIS RUN", "ACTIVITY OF EACH WORKER", "STREAMS",
+                        "INSIGHTS FOR THIS RUN"):
+            assert heading in report, heading
+        assert {r["worker_count"] for r in env.rows(folder / "streams.csv")} == {str(workers)}
+    worker_two = run_dir / "fake-tap" / "workers_2"
+    assert "streams_complete" in (worker_two / "report.txt").read_text()
+    log_one = (worker_two / "logs" / "worker_1.log").read_text()
+    log_two = (worker_two / "logs" / "worker_2.log").read_text()
+    assert "[WORKER-1]" in log_one and "[WORKER-2]" not in log_one and "[WORKER-2]" in log_two
+    assert "[SCHEDULER]" in (worker_two / "logs" / "run.log").read_text()
 
     # credentials the (fake) tap leaked to stderr must never reach logs or reports
     for root, _dirs, files in os.walk(str(tmp_path / "results")):
@@ -234,7 +295,7 @@ def test_full_workflow_yes_artifacts_and_no_tap_changes(tmp_path, api):
                 text = open(os.path.join(root, name), encoding="utf-8", errors="replace").read()
                 assert SECRET_PASSWORD not in text and SECRET_TOKEN not in text, name
     assert any("<redacted>" in open(p, encoding="utf-8").read()
-               for p in [str(f) for f in (run_dir / "artifacts" / "fake-tap" / "workers_1").glob("*leaky*stderr.log")])
+               for p in [str(f) for f in (run_dir / "fake-tap" / "artifacts" / "workers_1").glob("*leaky*stderr.log")])
 
 
 def test_record_limits_hierarchy_enforced_identically_and_without_extra_requests(tmp_path, api):
@@ -243,7 +304,7 @@ def test_record_limits_hierarchy_enforced_identically_and_without_extra_requests
                "stream_record_limits": {"fake-tap": {"c": 25}}})
     assert env.run("--workers", "1", "2", run_id="2026-01-02_00-00-00") == 0
     run_dir = env.results / "2026-01-02_00-00-00"
-    streams = env.rows(run_dir / "stream_level_results.csv")
+    streams = env.rows(run_dir / "fake-tap" / "stream_level_results.csv")
     for workers in ("1", "2"):
         by_name = {r["stream_name"]: r for r in streams if r["worker_count"] == workers}
         assert by_name["c"]["records_extracted"] == "25" and by_name["c"]["record_limit"] == "25"   # stream beats tap
@@ -252,7 +313,7 @@ def test_record_limits_hierarchy_enforced_identically_and_without_extra_requests
         assert by_name["d"]["records_extracted"] == "10" and by_name["d"]["stream_status"] == "COMPLETED"
         assert int(by_name["a_child"]["records_extracted"]) <= 15
         assert by_name["a"]["api_requests_after_limit"] == "0"
-    rows = env.by_workers(run_dir / "parallelism_report.csv")
+    rows = env.by_workers(run_dir / "fake-tap" / FULL)
     assert rows[1]["benchmark_status"] == "COMPLETED_WITH_LIMIT" and rows[1]["failed_streams"] == "0"
     assert rows[1]["limited_streams"] == rows[2]["limited_streams"] and rows[1]["total_records"] == rows[2]["total_records"]
     assert rows[1]["record_limit"].startswith("mixed")
@@ -262,7 +323,7 @@ def test_record_limits_hierarchy_enforced_identically_and_without_extra_requests
 
     # CLI --record-limit overrides every config-file limit
     assert env.run("--workers", "1", "--record-limit", "5", run_id="2026-01-02_00-00-01") == 0
-    cli_streams = env.rows(env.results / "2026-01-02_00-00-01" / "stream_level_results.csv")
+    cli_streams = env.rows(env.results / "2026-01-02_00-00-01" / "fake-tap" / "stream_level_results.csv")
     assert {r["stream_name"]: r["records_extracted"] for r in cli_streams if r["stream_name"] in ("a", "b", "c")} == \
         {"a": "5", "b": "5", "c": "5"}
 
@@ -271,14 +332,14 @@ def test_failed_stream_is_reported_and_is_not_blamed_on_parallelism(tmp_path, ap
     env = Env(tmp_path, api.url, [_selected("a"), _selected("bad"), _selected("b")])
     assert env.run(run_id="2026-01-03_00-00-00") == 0
     run_dir = env.results / "2026-01-03_00-00-00"
-    rows = env.by_workers(run_dir / "parallelism_report.csv")
+    rows = env.by_workers(run_dir / "fake-tap" / FULL)
     assert rows[1]["benchmark_status"] == "PARTIAL" and rows[1]["failed_stream_names"] == "bad"
     assert rows[1]["successful_streams"] == "2" and rows[1]["failed_streams"] == "1"
     assert rows[2]["can_parallel_extraction_be_done"] == "YES"          # fails identically at 1 worker: not a parallel problem
-    errors = env.rows(run_dir / "errors.csv")
+    errors = env.rows(run_dir / "fake-tap" / "errors.csv")
     assert any(e["category"] == "SERVER_ERROR" and e["http_status"] == "500" for e in errors)
-    assert "CONSISTENT" in (run_dir / "parallelism_report.txt").read_text()
-    stream = [r for r in env.rows(run_dir / "stream_level_results.csv") if r["stream_name"] == "bad"][0]
+    assert "CONSISTENT" in (run_dir / "fake-tap" / "parallelism_report.txt").read_text()
+    stream = [r for r in env.rows(run_dir / "fake-tap" / "stream_level_results.csv") if r["stream_name"] == "bad"][0]
     assert stream["stream_status"] == "FAILED" and stream["error_category"] == "SERVER_ERROR"
 
 
@@ -286,7 +347,7 @@ def test_stream_that_only_fails_under_concurrency_gives_NO(tmp_path, api):
     env = Env(tmp_path, api.url, [_selected("fragile"), _selected("slow1")])
     assert env.run(run_id="2026-01-04_00-00-00") == 0
     run_dir = env.results / "2026-01-04_00-00-00"
-    rows = env.by_workers(run_dir / "parallelism_report.csv")
+    rows = env.by_workers(run_dir / "fake-tap" / FULL)
     assert rows[1]["benchmark_status"] == "COMPLETED"
     assert rows[2]["failed_stream_names"] == "fragile" and rows[2]["worker_count_safe"] == "NO"
     assert rows[2]["can_parallel_extraction_be_done"] == "NO" and rows[2]["recommended_worker_count"] == "0"
@@ -294,14 +355,14 @@ def test_stream_that_only_fails_under_concurrency_gives_NO(tmp_path, api):
     assert rows[2]["speedup"] == "" and rows[2]["improvement_percentage"] == ""
     assert "not like-for-like" in rows[2]["notes"] and rows[1]["extraction_status"] == "SUCCESS"
     assert rows[2]["extraction_status"] == "PARTIAL"
-    txt = (run_dir / "parallelism_report.txt").read_text()
-    assert "streams_complete" in txt and "PARALLEL-ONLY" in txt and "Can Parallel Extraction Be Done? NO" in txt
+    txt = (run_dir / "fake-tap" / "parallelism_report.txt").read_text()
+    assert "streams_complete" in txt and "PARALLEL-ONLY" in txt and "NO - parallel extraction did not pass" in txt
 
 
 def test_recovered_429_is_tracked_but_does_not_force_NO(tmp_path, api):
     env = Env(tmp_path, api.url, [_selected("throttled"), _selected("b")])
     assert env.run(run_id="2026-01-05_00-00-00") == 0
-    rows = env.by_workers(env.results / "2026-01-05_00-00-00" / "parallelism_report.csv")
+    rows = env.by_workers(env.results / "2026-01-05_00-00-00" / "fake-tap" / FULL)
     assert int(rows[1]["http_429_count"]) >= 1 and rows[1]["benchmark_status"] == "COMPLETED"
     assert rows[1]["rate_limit_encountered"] == "YES" and rows[2]["rate_limit_encountered"] == "NO"
     assert rows[1]["extraction_status"] == "SUCCESS"
@@ -315,7 +376,7 @@ def test_recovered_429_is_tracked_but_does_not_force_NO(tmp_path, api):
 def test_cli_overrides_config_and_results_are_never_overwritten(tmp_path, api):
     env = Env(tmp_path, api.url, [_selected("d"), _selected("b")], {"workers": [1, 2]})
     assert env.run("--workers", "1", "3", run_id="2026-01-06_00-00-00") == 0
-    rows = [r for r in env.rows(env.results / "2026-01-06_00-00-00" / "parallelism_report.csv") if r["tap_name"] == "fake-tap"]
+    rows = [r for r in env.rows(env.results / "2026-01-06_00-00-00" / "fake-tap" / FULL) if r["tap_name"] == "fake-tap"]
     assert sorted({int(r["worker_count"]) for r in rows}) == [1, 3]
     first_snapshot = _hash_tree(str(env.results / "2026-01-06_00-00-00"))
     assert env.run("--workers", "1", "2", run_id="2026-01-06_00-00-00") == 2          # refuses to reuse the folder
@@ -330,7 +391,7 @@ def test_cli_overrides_config_and_results_are_never_overwritten(tmp_path, api):
 def test_longest_first_schedule_keeps_results_in_catalog_order(tmp_path, api):
     env = Env(tmp_path, api.url, [_selected("d"), _selected("c"), _selected("b")])
     assert env.run("--workers", "1", "2", "--schedule", "longest-first", run_id="2026-01-07_00-00-00") == 0
-    rows = env.by_workers(env.results / "2026-01-07_00-00-00" / "parallelism_report.csv")
+    rows = env.by_workers(env.results / "2026-01-07_00-00-00" / "fake-tap" / FULL)
     assert "longest-first" in rows[2]["notes"] and "longest-first" not in rows[1]["notes"]
     log = (env.logs / "fake-tap" / "2026-01-07_00-00-00" / "workers_2.log").read_text()
     queued = [line.split("unit=")[1].split()[0] for line in log.splitlines() if "[SCHEDULER] queued" in line]
@@ -344,41 +405,43 @@ def test_broken_environment_is_reported_as_environment_not_as_a_parallelism_verd
     env = Env(tmp_path, api.url, BASIC, entry_point="module_that_is_not_installed:main")
     assert env.run("--workers", "1", "2", run_id="2026-01-08_00-00-00") == 0
     run_dir = env.results / "2026-01-08_00-00-00"
-    rows = env.rows(run_dir / "parallelism_report.csv")
+    rows = env.rows(run_dir / "fake-tap" / FULL)
     row = [r for r in rows if r["tap_name"] == "fake-tap"][0]
     assert row["benchmark_status"] == "SKIPPED_ENVIRONMENT" and row["extraction_status"] == "SKIPPED"
     assert row["evaluation_status"] == "NOT_EVALUATED" and row["decision_basis"] == "NOT_EVALUATED_ENVIRONMENT"
     assert "pip install -e" in row["error_summary"] and "module_that_is_not_installed" in row["error_summary"]
     assert not (env.logs / "fake-tap").exists()                 # nothing was executed
     assert api.requests == {}                                   # and no API call was made
-    assert "NOT_EVALUATED" in (run_dir / "parallelism_report.txt").read_text()
+    assert "NOT_EVALUATED" in (run_dir / "fake-tap" / "parallelism_report_full.csv").read_text()
+    assert "NOT TESTED" in (run_dir / "fake-tap" / "parallelism_report.txt").read_text()
 
 
 def test_environment_failure_during_the_run_discards_the_tap_results(tmp_path, api):
     env = Env(tmp_path, api.url, [_selected("envbreak"), _selected("d"), _selected("b")])
     assert env.run("--workers", "1", "2", run_id="2026-01-08_00-00-01") == 0
     run_dir = env.results / "2026-01-08_00-00-01"
-    row = [r for r in env.rows(run_dir / "parallelism_report.csv") if r["tap_name"] == "fake-tap"]
+    row = [r for r in env.rows(run_dir / "fake-tap" / FULL) if r["tap_name"] == "fake-tap"]
     assert len(row) == 1 and row[0]["benchmark_status"] == "SKIPPED_ENVIRONMENT"
     assert "stopped being runnable" in row[0]["error_summary"] and "missing_dependency" in row[0]["error_summary"]
     assert (env.logs / "fake-tap" / "2026-01-08_00-00-01" / "workers_1.log").is_file()
     assert not (env.logs / "fake-tap" / "2026-01-08_00-00-01" / "workers_2.log").exists()   # stopped immediately
-    assert env.rows(run_dir / "stream_level_results.csv") == []
+    assert env.rows(run_dir / "fake-tap" / "stream_level_results.csv") == []
 
 
 def test_failed_baseline_is_inconclusive_and_parallel_runs_are_not_attempted(tmp_path, api):
     env = Env(tmp_path, api.url, [_selected("bad"), _selected("bad2"), _selected("bad3"), _selected("bad4")])
     assert env.run("--workers", "1", "2", "3", run_id="2026-01-08_00-00-02") == 0
     run_dir = env.results / "2026-01-08_00-00-02"
-    rows = env.by_workers(run_dir / "parallelism_report.csv")
+    rows = env.by_workers(run_dir / "fake-tap" / FULL)
     assert set(rows) == {1}                                     # no pointless higher-worker runs
     assert rows[1]["extraction_status"] == "FAILURE" and rows[1]["can_parallel_extraction_be_done"] == "NO"
     assert rows[1]["evaluation_status"] == "INCONCLUSIVE" and rows[1]["decision_basis"] == "NOT_EVALUATED_BASELINE_FAILED"
-    assert "were NOT run" in (run_dir / "parallelism_report.txt").read_text()
+    tap_txt = (run_dir / "fake-tap" / "parallelism_report.txt").read_text()
+    assert "were NOT run" in tap_txt
     assert "stopped after the first 3 work units" in rows[1]["notes"]
     assert "continue_on_stream_failure" not in rows[1]["notes"]     # the real reason is reported, not a wrong one
     assert sorted(p.name for p in (env.logs / "fake-tap" / "2026-01-08_00-00-02").iterdir()) == ["workers_1.log"]
-    assert "INCONCLUSIVE" in (run_dir / "parallelism_report.txt").read_text()
+    assert "UNKNOWN" in tap_txt and "Not conclusive" in tap_txt
     assert api.requests.get("bad4") is None                     # fail-fast: the 4th stream was never requested
 
 
@@ -390,12 +453,12 @@ def test_stream_sampling_is_identical_for_every_worker_count_and_flagged(tmp_pat
     assert "benchmarked=3" in out and "SAMPLED (config-tap)" in out and "planned runs: 2 worker count(s)" in out
     assert env.run("--workers", "1", "2", "--max-streams", "2", run_id="2026-01-08_00-00-03") == 0   # CLI beats the file
     run_dir = env.results / "2026-01-08_00-00-03"
-    rows = env.by_workers(run_dir / "parallelism_report.csv")
+    rows = env.by_workers(run_dir / "fake-tap" / FULL)
     assert rows[1]["total_streams"] == rows[2]["total_streams"] == "2"
-    assert {r["stream_name"] for r in env.rows(run_dir / "stream_level_results.csv")} == {"a", "b"}
-    assert "SAMPLED" in (run_dir / "parallelism_report.txt").read_text()
+    assert {r["stream_name"] for r in env.rows(run_dir / "fake-tap" / "stream_level_results.csv")} == {"a", "b"}
+    assert "SAMPLED" in (run_dir / "fake-tap" / "parallelism_report.txt").read_text()
     assert env.run("--workers", "1", "--all-streams", run_id="2026-01-08_00-00-04") == 0
-    assert env.by_workers(env.results / "2026-01-08_00-00-04" / "parallelism_report.csv")[1]["total_streams"] == "4"
+    assert env.by_workers(env.results / "2026-01-08_00-00-04" / "fake-tap" / FULL)[1]["total_streams"] == "4"
 
 
 def test_same_tap_gives_the_same_conclusion_in_a_different_folder(tmp_path, api):
@@ -406,7 +469,7 @@ def test_same_tap_gives_the_same_conclusion_in_a_different_folder(tmp_path, api)
         folder.mkdir(parents=True)
         env = Env(folder, api.url, [_selected("a"), _selected("b"), _selected("c"), _selected("d")])
         assert env.run("--workers", "1", "2", run_id="2026-01-09_00-00-00") == 0
-        rows = env.by_workers(env.results / "2026-01-09_00-00-00" / "parallelism_report.csv")
+        rows = env.by_workers(env.results / "2026-01-09_00-00-00" / "fake-tap" / FULL)
         outcomes.append([(w, r["can_parallel_extraction_be_done"], r["max_workers_successfully_tested"],
                           r["extraction_status"], r["total_records"], r["successful_streams"], r["evaluation_status"])
                          for w, r in sorted(rows.items())])
@@ -418,15 +481,19 @@ def test_more_workers_than_streams_is_reported_honestly(tmp_path, api, capsys):
     assert env.run("--workers", "8", "2", "--dry-run") == 0
     assert "WARNING: worker count(s) [8] exceed the 3 work units" in capsys.readouterr().out
     assert env.run("--workers", "8", "2", run_id="2026-01-10_00-00-00") == 0      # unsorted on purpose
-    rows = env.by_workers(env.results / "2026-01-10_00-00-00" / "parallelism_report.csv")
+    rows = env.by_workers(env.results / "2026-01-10_00-00-00" / "fake-tap" / FULL)
     assert sorted(rows) == [1, 2, 8]                                              # 1 added, order fixed
     assert rows[8]["effective_workers"] == "3" and rows[8]["max_observed_concurrency"] == "3"
     assert rows[8]["max_workers_successfully_tested"] == "3"                      # not 8: only 3 streams exist
     assert rows[2]["effective_workers"] == "2"
     assert "only 3 work units" in rows[8]["notes"] and "only" not in rows[2]["notes"]
     assert rows[8]["can_parallel_extraction_be_done"] == "YES"
-    txt = (env.results / "2026-01-10_00-00-00" / "parallelism_report.txt").read_text()
-    assert "only 3 work units exist" in txt and "extra 5 worker(s)" in txt
+    friendly = {int(r["Workers requested"]): r for r in env.rows(env.results / "2026-01-10_00-00-00" / "worker_comparison.csv")
+                if r["Workers requested"]}
+    assert "only 3 streams can run at once, so 5 worker(s) stayed idle" in friendly[8]["What this means"]
+    assert "stayed idle" not in friendly[2]["What this means"]
+    txt = (env.results / "2026-01-10_00-00-00" / "fake-tap" / "parallelism_report.txt").read_text()
+    assert "8*" in txt and "more workers than streams" in txt
 
 
 def test_invalid_configuration_is_rejected_with_exit_code_2(tmp_path, api, capsys):

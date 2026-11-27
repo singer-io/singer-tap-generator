@@ -177,11 +177,15 @@ def load_registry(path: str, workspace_root: str = WORKSPACE_ROOT) -> Dict[str, 
 
 
 def resolve_tap_name(specs: Dict[str, TapSpec], requested: str) -> str:
+    """Exact registry name, an alias, or the short form without the ``tap-`` prefix (``jira`` -> ``tap-jira``)."""
     if requested in specs:
         return requested
     for name, spec in specs.items():
         if requested in spec.aliases:
             return name
+    short = "tap-" + requested.lower().replace("_", "-")
+    if requested and short in specs:
+        return short
     raise RegistryError("unknown tap %r; known taps: %s" % (requested, ", ".join(sorted(specs))))
 
 

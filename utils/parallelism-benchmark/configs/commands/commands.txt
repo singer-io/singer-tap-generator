@@ -1,0 +1,1 @@
+python benchmark.py --config configs\config_tap_chargify\benchmark_config.json --taps tap-chargify

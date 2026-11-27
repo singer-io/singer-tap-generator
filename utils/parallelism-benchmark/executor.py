@@ -427,13 +427,18 @@ class StreamScheduler:
         level = logging.INFO if result.status in OK_STATUSES else logging.ERROR
         counts = ",".join("%s=%d%s" % (s, t.records, "(limit)" if t.limit_reached else "")
                           for s, t in result.tallies.items() if t.records or t.limit_reached) or "none"
+        resources = ("cpu=%.2fs peak_memory=%.1fMB" % (http.cpu_seconds, http.peak_memory_bytes / 1048576.0)
+                     if http.cpu_seconds is not None and http.peak_memory_bytes is not None
+                     else "cpu=n/a peak_memory=n/a")
         self.logger.log(
             level, "[WORKER-%d] END   unit=%s status=%s exit=%s start=%s end=%s duration=%.2fs records=%d "
-                   "requests=%d requests_after_limit=%d http429=%d throttle_signals=%d retries=%d startup=%.2fs "
-                   "stream_records=%s", worker_id, result.unit_id, result.status, result.exit_code,
+                   "requests=%d ok_requests=%d requests_after_limit=%d http429=%d throttle_signals=%d retries=%d "
+                   "retry_delay=%.1fs avg_response=%.0fms max_response=%.0fms startup=%.2fs %s stream_records=%s",
+            worker_id, result.unit_id, result.status, result.exit_code,
             utc_iso(result.start_ts), utc_iso(result.end_ts), result.duration or 0.0, result.records, http.requests,
-            result.requests_after_limit, http.http_429, http.throttle_signals, http.retries,
-            result.startup_seconds or 0.0, counts)
+            http.ok_requests, result.requests_after_limit, http.http_429, http.throttle_signals, http.retries,
+            http.retry_delay_seconds, 1000.0 * http.request_seconds / http.requests if http.requests else 0.0,
+            1000.0 * http.max_request_seconds, result.startup_seconds or 0.0, resources, counts)
         for error in result.errors:
             level = logging.WARNING if error.stream_eventually_succeeded else logging.ERROR
             if error.category in ("RATE_LIMIT", "THROTTLING"):

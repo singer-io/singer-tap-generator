@@ -1,0 +1,29 @@
+{
+  "_comment": "Benchmark configuration for tap-activecampaign only. Run: python benchmark.py --config configs/config_tap_activecampaign/benchmark_config.json",
+  "workers": [1, 2, 4, 8, 12],
+  "enabled_taps": [
+    "tap-activecampaign"
+  ],
+  "timeout_seconds": 1800,
+  "stream_timeout_seconds": 1800,
+  "continue_on_stream_failure": true,
+  "stop_on_unstable_run": false,
+  "merge_output": true,
+  "keep_unit_outputs": false,
+  "native_baseline": false,
+  "log_level": "INFO",
+  "check_environment": true,
+  "baseline_fail_fast": 3,
+  "schedule_order": "longest_first",
+  "default_record_limit": null,
+  "tap_record_limits": {
+  },
+  "stream_record_limits": {
+  },
+  "max_streams": null,
+  "tap_max_streams": {
+  },
+  "max_429_ratio": 0.10,
+  "record_tolerance_pct": 2.0,
+  "recommendation_min_speedup": 1.2
+}

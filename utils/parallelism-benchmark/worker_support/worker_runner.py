@@ -131,6 +131,46 @@ def _install_http_hook():
     return True
 
 
+def _resource_usage():
+    """CPU seconds (user + kernel) and peak memory (bytes) of this process, standard library only.
+
+    Returns ``{}`` when the platform offers no way to measure them, so nothing is ever invented."""
+    try:
+        if os.name == "nt":
+            import ctypes  # pylint: disable=import-outside-toplevel
+            from ctypes import wintypes  # pylint: disable=import-outside-toplevel
+
+            class _Counters(ctypes.Structure):
+                _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                            ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                            ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+
+            kernel32, psapi = ctypes.windll.kernel32, ctypes.windll.psapi
+            kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+            kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+            handle = kernel32.GetCurrentProcess()
+            created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+            if not kernel32.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
+                                            ctypes.byref(kernel), ctypes.byref(user)):
+                return {}
+            ticks = lambda ft: (ft.dwHighDateTime << 32) | ft.dwLowDateTime  # noqa: E731  (100 ns units)
+            counters = _Counters()
+            counters.cb = ctypes.sizeof(_Counters)
+            psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(_Counters), wintypes.DWORD]
+            if not psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+                return {}
+            return {"cpu_seconds": round((ticks(kernel) + ticks(user)) / 1e7, 3),
+                    "peak_memory_bytes": int(counters.PeakWorkingSetSize)}
+        import resource  # pylint: disable=import-outside-toplevel,import-error
+        usage = resource.getrusage(resource.RUSAGE_SELF)
+        scale = 1 if sys.platform == "darwin" else 1024      # ru_maxrss: bytes on macOS, kilobytes on Linux
+        return {"cpu_seconds": round(usage.ru_utime + usage.ru_stime, 3), "peak_memory_bytes": int(usage.ru_maxrss * scale)}
+    except Exception:  # pylint: disable=broad-except
+        return {}
+
+
 class _BackoffHandler(logging.Handler):
     def emit(self, record):
         try:
@@ -182,7 +222,8 @@ class _LimitWriter:
         self._reached.add(stream)
         if self._should_stop(stream):
             self._inner.flush()
-            _emit({"ev": "limit_stop", "ts": time.time(), "stream": stream, "records": count, "limit": limit})
+            _emit({"ev": "limit_stop", "ts": time.time(), "stream": stream, "records": count, "limit": limit,
+                   **_resource_usage()})
             os._exit(0)  # pylint: disable=protected-access
 
     def __getattr__(self, name):
@@ -266,7 +307,7 @@ def main():
         exit_code = 1
         raise
     finally:
-        _emit({"ev": "process_end", "ts": time.time(), "exit_code": exit_code})
+        _emit({"ev": "process_end", "ts": time.time(), "exit_code": exit_code, **_resource_usage()})
     return exit_code
 
 
