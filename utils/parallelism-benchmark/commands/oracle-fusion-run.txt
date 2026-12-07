@@ -1,0 +1,1 @@
+python benchmark.py --config configs\config_tap_oracle_fusion\benchmark_config.json --tap oracle-fusion

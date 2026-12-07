@@ -262,6 +262,10 @@ def test_full_workflow_yes_artifacts_and_no_tap_changes(tmp_path, api):
     assert management[1]["failed_records"] == "" and management[1]["log_file"] == "logs_fake_tap/workers_2.log"
     assert float(management[1]["speedup_vs_1_worker"]) > 1.0 and management[0]["speedup_vs_1_worker"] == "1.0"
     assert (run_dir / "fake-tap" / "logs_fake_tap" / "workers_1.log").is_file()
+    assert management[1]["output_file"] == "output_fake_tap/workers_2_output.jsonl"
+    copied_output = run_dir / "fake-tap" / "output_fake_tap" / "workers_2_output.jsonl"
+    assert copied_output.read_text() == merged.read_text()
+    assert (run_dir / "fake-tap" / "output_fake_tap" / "workers_1_output.jsonl").is_file()
     assert "[WORKER-2] START" in (run_dir / "fake-tap" / "logs_fake_tap" / "workers_2.log").read_text()
     columns_doc = (run_dir / "fake-tap" / "parallelism_report_columns.txt").read_text()
     assert all(("\n" + name + "\n") in columns_doc for name in CSV_COLUMN_NAMES)

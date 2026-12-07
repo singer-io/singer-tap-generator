@@ -1,0 +1,1 @@
+python benchmark.py --config configs\config_tap_salesforce\benchmark_config.json --tap salesforce

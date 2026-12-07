@@ -1,0 +1,1 @@
+python benchmark.py --config configs\config_tap_sap_success_factors\benchmark_config.json --tap sap-success-factors

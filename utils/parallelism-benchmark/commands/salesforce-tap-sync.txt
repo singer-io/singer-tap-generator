@@ -1,0 +1,2 @@
+cd ..\tap-salesforce
+cmd /c "venv\Scripts\tap-salesforce --config ./tmp/configs/config.json --properties ./tmp/catalogs/catalog.json > ./tmp/outputs/output.json"

@@ -1,5 +1,6 @@
 """Management-facing deliverables of one tap: the CSV (one row per worker count), its column dictionary,
-the executive sections of ``parallelism_report.txt`` and the per-configuration log folder ``logs_<tap>/``.
+the executive sections of ``parallelism_report.txt`` and the per-configuration folders ``logs_<tap>/`` (logs)
+and ``output_<tap>/`` (Singer output of the sync run).
 
 Everything is derived from the report rows the framework already builds (``metrics.run_metrics`` + ``decision``), so it
 works for every tap. The CSV columns and their documentation come from ONE list (``COLUMNS``) and cannot drift apart.
@@ -67,6 +68,12 @@ def _status_code(row: Dict[str, Any], _ctx: Dict[str, Any]) -> str:
 
 def _log_file(row: Dict[str, Any], ctx: Dict[str, Any]) -> Any:
     return "%s/workers_%d.log" % (ctx["log_folder"], row["worker_count"]) if _is_pool(row) and ctx["has_logs"] else None
+
+
+def _output_file(row: Dict[str, Any], ctx: Dict[str, Any]) -> Any:
+    if not (_is_pool(row) and ctx.get("has_output") and row.get("output_file")):
+        return None
+    return "%s/%s" % (ctx["output_folder"], output_file_name(row["worker_count"]))
 
 
 COLUMNS: List[Column] = [
@@ -239,6 +246,10 @@ COLUMNS: List[Column] = [
            "File inside logs_<tap>/ (relative to the folder of this CSV).",
            "Contains start/end, per-worker progress, requests, throttling, retries, errors and the final status.",
            _log_file),
+    Column("output_file", LABEL, "relative path", "Singer output of the sync run of this configuration.",
+           "File inside output_<tap>/ (relative to the folder of this CSV): the merged stdout of all workers.",
+           "One JSON message per line (SCHEMA, RECORD, STATE). Empty when the output was not merged (--no-merge).",
+           _output_file),
 ]
 
 CSV_COLUMN_NAMES = [c.name for c in COLUMNS]
@@ -250,6 +261,15 @@ def log_folder_name(tap_name: str) -> str:
     return "logs_" + short.replace("-", "_")
 
 
+def output_folder_name(tap_name: str) -> str:
+    """``tap-jira`` -> ``output_jira``."""
+    return "output_" + log_folder_name(tap_name)[len("logs_"):]
+
+
+def output_file_name(worker_count: int) -> str:
+    return "workers_%d_output.jsonl" % worker_count
+
+
 def _cell(value: Any) -> Any:
     if value is None or value == "":
         return ""
@@ -258,20 +278,21 @@ def _cell(value: Any) -> Any:
     return value
 
 
-def _context(section: TapSection, has_logs: bool) -> Dict[str, Any]:
+def _context(section: TapSection, has_logs: bool, has_output: bool) -> Dict[str, Any]:
     decision = section.decision
     return {"recommended": decision.recommended_workers if decision else 0, "has_logs": has_logs,
-            "log_folder": log_folder_name(section.tap_name)}
+            "log_folder": log_folder_name(section.tap_name), "has_output": has_output,
+            "output_folder": output_folder_name(section.tap_name)}
 
 
-def csv_rows(section: TapSection, has_logs: bool = True) -> List[Dict[str, Any]]:
-    ctx = _context(section, has_logs)
+def csv_rows(section: TapSection, has_logs: bool = True, has_output: bool = True) -> List[Dict[str, Any]]:
+    ctx = _context(section, has_logs, has_output)
     return [{c.name: _cell(c.get(row, ctx)) for c in COLUMNS} for row in section.rows]
 
 
-def write_management_csv(path: str, section: TapSection, has_logs: bool = True) -> int:
+def write_management_csv(path: str, section: TapSection, has_logs: bool = True, has_output: bool = True) -> int:
     """``parallelism_report.csv``: one row per worker configuration, plain machine-readable values."""
-    rows = csv_rows(section, has_logs)
+    rows = csv_rows(section, has_logs, has_output)
     with open(path, "w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=CSV_COLUMN_NAMES, lineterminator="\n")
         writer.writeheader()
@@ -319,6 +340,22 @@ def copy_run_logs(tap_folder: str, section: TapSection) -> List[str]:
             continue
         os.makedirs(target, exist_ok=True)
         name = "workers_%d.log" % row["worker_count"]
+        shutil.copyfile(source, os.path.join(target, name))
+        copied.append(name)
+    return copied
+
+
+def copy_run_outputs(tap_folder: str, section: TapSection) -> List[str]:
+    """Copy the Singer output of every worker configuration to ``<tap folder>/output_<tap>/workers_<N>_output.jsonl``."""
+    target = os.path.join(tap_folder, output_folder_name(section.tap_name))
+    copied: List[str] = []
+    for row in section.rows:
+        rel = row.get("output_file")
+        source = os.path.join(FRAMEWORK_DIR, rel) if rel else ""
+        if not _is_pool(row) or not source or not os.path.isfile(source):
+            continue
+        os.makedirs(target, exist_ok=True)
+        name = output_file_name(row["worker_count"])
         shutil.copyfile(source, os.path.join(target, name))
         copied.append(name)
     return copied
@@ -704,6 +741,7 @@ def final_summary(section: TapSection, tap_folder: str) -> List[str]:
         lines.append("RECOMMENDED WORKERS  : %s" % (recommended or "1 (no safe parallel setup found)"))
         lines.append(info["headline"])
     lines += ["Reports and logs     : " + tap_folder,
-              "  parallelism_report.txt | parallelism_report.csv | %s | %s/" % (COLUMNS_DOC, log_folder_name(section.tap_name)),
+              "  parallelism_report.txt | parallelism_report.csv | %s | %s/ | %s/" % (
+                  COLUMNS_DOC, log_folder_name(section.tap_name), output_folder_name(section.tap_name)),
               "=" * 70]
     return lines

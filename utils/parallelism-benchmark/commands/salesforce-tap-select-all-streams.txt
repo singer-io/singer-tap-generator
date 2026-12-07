@@ -1,0 +1,2 @@
+cd ..\tap-salesforce
+python ./tmp/scripts/add_selected.py catalog

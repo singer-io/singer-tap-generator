@@ -33,7 +33,8 @@ Separate per-tap settings live in `configs/config_tap_<name>/benchmark_config.js
 Then open the **tap folder printed at the end** (`results/<run>/<tap>/`; `results/latest.json` points to the newest run). It contains the
 management deliverables: **`parallelism_report.txt`** (executive summary, comparison table, impact analysis, recommendation),
 **`parallelism_report.csv`** (all metrics, one row per worker count), **`parallelism_report_columns.txt`** (what every CSV column means)
-and **`logs_<tap>/workers_<N>.log`** (one log per worker configuration, e.g. `logs_jira/workers_4.log`).
+and **`logs_<tap>/workers_<N>.log`** (one log per worker configuration, e.g. `logs_jira/workers_4.log`) and
+**`output_<tap>/workers_<N>_output.jsonl`** (the Singer output of that configuration's sync run, e.g. `output_jira/workers_4_output.jsonl`).
 
 ---
 
@@ -267,6 +268,7 @@ results/
     │   ├── parallelism_report.csv       every metric, one row per worker count, machine-readable (snake_case columns)
     │   ├── parallelism_report_columns.txt  what each CSV column means: unit, measured/derived, how calculated, how to read it
     │   ├── logs_chargify/               workers_1.log, workers_2.log, ... one log per worker configuration
+    │   ├── output_chargify/             workers_1_output.jsonl, workers_2_output.jsonl, ... Singer output of each sync run
     │   ├── workers_<N>/                 report, streams and one log per individual worker of that configuration
     │   ├── parallelism_report_full.csv  every framework value (~75 technical columns, for scripts)
     │   ├── stream_level_results.csv     one row per stream and worker count

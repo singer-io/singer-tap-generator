@@ -22,7 +22,8 @@ from executor import StreamScheduler, UnitExecutor, close_logger, make_run_logge
 from metrics import (COMPLETED, COMPLETED_WITH_LIMIT, FAILED, PARTIAL, RunResult, SKIPPED, TIMED_OUT,
                      build_stream_results, compare_records, compare_to_baseline, run_metrics, stream_outcomes)
 from output_merger import merge_unit_outputs
-from management_report import (COLUMNS_DOC, copy_run_logs, final_summary, write_columns_doc, write_management_csv)
+from management_report import (COLUMNS_DOC, copy_run_logs, copy_run_outputs, final_summary, write_columns_doc,
+                               write_management_csv)
 from probe import probe_environment
 from report_generator import (DECISION_SCOPE, TapSection, skipped_row, write_comparison_csv, write_csv,
                               write_error_csv, write_overview_csv, write_overview_txt, write_stream_csv,
@@ -531,7 +532,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     for section in sections:
         tap_folder = tap_results_dir(run_dir, section.tap_name)
         copied_logs = copy_run_logs(tap_folder, section)
-        write_management_csv(os.path.join(tap_folder, REPORT_CSV), section, has_logs=bool(copied_logs))
+        copied_outputs = copy_run_outputs(tap_folder, section)
+        write_management_csv(os.path.join(tap_folder, REPORT_CSV), section, has_logs=bool(copied_logs),
+                             has_output=bool(copied_outputs))
         write_columns_doc(os.path.join(tap_folder, COLUMNS_DOC))
         write_csv(os.path.join(tap_folder, TAP_FULL_CSV), [section])
         stream_count += write_stream_csv(os.path.join(tap_folder, "stream_level_results.csv"), [section])
@@ -543,7 +546,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "files": {"overview_csv": REPORT_CSV, "overview_txt": "parallelism_report.txt", "summary_json": RUN_MARKER,
                       "worker_comparison_csv": COMPARISON_CSV, "per_tap_folder": "<tap name>/",
                       "per_tap_files": ["parallelism_report.txt", REPORT_CSV, COLUMNS_DOC, "logs_<tap>/workers_<N>.log",
-                                        TAP_FULL_CSV, "workers_<N>/", "stream_level_results.csv", "errors.csv",
+                                                              "output_<tap>/workers_<N>_output.jsonl", TAP_FULL_CSV, "workers_<N>/", "stream_level_results.csv", "errors.csv",
                                         "artifacts/"],
                       "logs_dir": _rel(os.path.join(config.logs_dir))},
             "stream_result_rows": stream_count, "error_events": error_count}
