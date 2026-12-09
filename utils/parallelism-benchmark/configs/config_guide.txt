@@ -2,12 +2,12 @@
                     TAP PARALLELISM BENCHMARK - RUN GUIDE AND CONFIGURATION REFERENCE
 ====================================================================================================
 
-This file has three parts. Everything in it was checked against the code (config.py, tap_registry.py,
-catalog_utils.py, benchmark.py, executor.py, decision.py, probe.py).
+This file has four parts. Everything in it was checked against the code (config.py, tap_registry.py,
+catalog_utils.py, scopes.py, benchmark.py, executor.py, decision.py, probe.py, consolidated_report.py).
 
   PART 1  HOW TO RUN THE TAP ANALYSIS (step by step)            <- start here
   PART 2  configs/tap_registry.json   - every field (where each tap lives and how it is run)
-  PART 3  configs/benchmark_config.json - every field (what to run: workers, taps, limits, timeouts)
+  PART 3  configs/benchmark_config.json - every field (one file: tap-specific section on top, common below)
   PART 4  Command-line options and which one wins over the file
 
 For the purpose of the framework, how it works and how to read the results, see README.md.
@@ -92,6 +92,14 @@ PART 1 - HOW TO RUN THE TAP ANALYSIS
     python benchmark.py                                     # every tap in "enabled_taps"
     python benchmark.py --config configs\config_tap_jira\benchmark_config.json --tap jira   # own settings file
 
+  Which streams are benchmarked and how (details: part 3, sections 3.0 and 3.2a):
+    python benchmark.py --tap jira                                         # DEFAULT: all selected streams together
+    python benchmark.py --tap jira --execution-mode stream_by_stream       # every stream alone, own folder each
+    python benchmark.py --tap jira --execution-mode both                   # full catalog + every stream alone
+    python benchmark.py --tap jira --streams projects users issues         # only these streams (explicit list)
+    python benchmark.py --tap jira --streams projects users --execution-mode stream_by_stream
+    python benchmark.py --tap jira --iterations 3                          # repeat everything 3 times, own folders
+
   --tap and --taps are the same option. A tap can be given by its registry name (tap-jira), by an
   alias, or by the short name without "tap-" (jira, oracle-fusion, sap_success_factors).
   Exit codes: 0 finished, 2 invalid configuration (nothing created), 130 interrupted (partial reports
@@ -102,25 +110,52 @@ PART 1 - HOW TO RUN THE TAP ANALYSIS
   The run prints its folder at the end. Everything is under results/<run_id>/ (run_id = date_time, or
   --run-id; a folder is never reused or overwritten). results/latest.json points to the newest run.
 
-    results/<run_id>/parallelism_report.txt       overview of all taps in the run
-    results/<run_id>/<tap>/parallelism_report.txt management report: executive summary, results table,
+  One benchmark SESSION (= one command) can contain several EXECUTIONS: the full catalog, every stream on
+  its own, and every iteration of them. Each execution has its own folder, named so that the name alone
+  says what it contains:
+
+    <tap>                                            default: full catalog, all selected streams, 1 iteration
+    <tap>__full_catalog__custom                      full catalog limited to the explicit stream list
+    <tap>__stream_by_stream__<stream>                one stream (with the child streams it emits) on its own
+    <tap>__<mode>__<scope>__iter<k>                  iteration k of any of the above (only when iterations > 1)
+      e.g.  tap-jira__stream_by_stream__users__iter2
+
+  Inside every execution folder the worker counts have their own files (workers_<N>) and the same files
+  exist whatever the mode is:
+
+    results/<run_id>/consolidated_report.txt      ALL executions of the session in one report: executions table,
+                                                  worker-count comparison, full catalog vs single streams, stream
+                                                  ranking, failures, errors, rate limiting, run-to-run variation
+    results/<run_id>/consolidated_report.csv      one row per execution and worker count (same columns as below)
+    results/<run_id>/consolidated_stream_results.csv   one row per stream, worker count and execution
+    results/<run_id>/consolidated_errors.csv      every error / throttle event / failed stream of every execution
+    results/<run_id>/parallelism_report.txt       overview of the session (one entry per execution)
+    results/<run_id>/<execution>/parallelism_report.txt   management report: executive summary, results table,
                                                   impact analysis, recommendation, technical details
-    results/<run_id>/<tap>/parallelism_report.csv one row per worker count, all metrics
-    results/<run_id>/<tap>/parallelism_report_columns.txt  what each CSV column means
-    results/<run_id>/<tap>/logs_<tap>/workers_<N>.log      one log per worker count (e.g. logs_jira/)
-    results/<run_id>/<tap>/workers_<N>/           report + logs of each individual worker
-    results/<run_id>/<tap>/errors.csv, stream_level_results.csv, parallelism_report_full.csv, artifacts/
-    results/<run_id>/worker_comparison.csv        plain-word comparison of all taps and worker counts
+    results/<run_id>/<execution>/parallelism_report.csv   one row per worker count, all metrics
+    results/<run_id>/<execution>/parallelism_report_columns.txt  what each CSV column means
+    results/<run_id>/<execution>/logs_<tap>/workers_<N>.log      one log per worker count (e.g. logs_jira/)
+    results/<run_id>/<execution>/workers_<N>/     report + logs of each individual worker
+    results/<run_id>/<execution>/errors.csv, stream_level_results.csv, parallelism_report_full.csv, artifacts/
+    results/<run_id>/worker_comparison.csv        plain-word comparison of all executions and worker counts
     results/<run_id>/execution_summary.json       machine-readable summary
     results/<run_id>/config_used.json             the settings of the run and where each value came from
-    logs/<tap>/<run_id>/workers_<N>.log           original run logs
+    logs/<tap>/<run_id>/workers_<N>.log           original run logs of the default execution
+    logs/<tap>/<run_id>/<mode>__<scope>[__iter<k>]/workers_<N>.log   original run logs of every other execution
   Compare two runs:   python compare_runs.py --list     |     python compare_runs.py RUN_A latest --tap tap-jira
 
 1.6  Important execution considerations
 ---------------------------------------
   * COST: the whole tap is extracted once per worker count (1, 2, 4, ...), so "workers": [1,2,4,6,8,10]
-    means six full extractions. Use record limits ("tap_record_limits" / --record-limit) or stream
-    sampling ("tap_max_streams" / --max-streams) for slow or large taps. Check the cost first with --dry-run.
+    means six full extractions. stream_by_stream repeats that for every stream (a stream plus its child
+    streams is one work unit), "both" adds a full-catalog execution, and "iterations": 3 multiplies it all
+    by three. --dry-run prints the executions (folders) and the planned number of tap processes first.
+    Use record limits ("tap_record_limits" / --record-limit) or stream sampling ("tap_max_streams" /
+    --max-streams) for slow or large taps.
+  * In stream_by_stream mode every execution has ONE work unit, so no worker count above 1 can make it
+    faster (effective_workers = 1) and the parallelism verdict of such an execution is "N/A", never a NO.
+    The mode measures the time, errors and throttling of every stream on its own; the full-catalog mode
+    (or "both") answers "which worker count is best".
   * Each worker is a separate Python process (tap process). N workers = up to N processes and up to N times
     the request rate of one process (client-side rate limiters are per process). Make sure the machine
     and the API can take it. Counts above the number of work units add no concurrency.
@@ -378,26 +413,91 @@ Default file: configs/benchmark_config.json (used when --config is not given; if
 exist the built-in defaults below are used). Use --config <path> for another file, for example one per tap
 (configs/config_tap_<name>/benchmark_config.json). A --config path that does not exist is an error.
 
+ONE file, TWO sections (recommended layout; the old flat layout without sections still works):
+
+    {
+      "tap_specific": {          <- SECTION A, at the top: what differs from tap to tap
+        "tap": "tap-jira",           (or "enabled_taps": [...] for several taps)
+        "streams": [],               explicit stream list ([] = every selected stream of the catalog)
+        "tap_streams": {},           explicit stream list per tap
+        "tap_record_limits": {}, "stream_record_limits": {}, "tap_max_streams": {}
+      },
+      "common": {                <- SECTION B, below: the same for every tap
+        "execution_mode": "full_catalog",   "iterations": 1,   "workers": [1, 2, 4, 6, 8, 10],
+        "results_dir": "results", "logs_dir": "logs", "log_level": "INFO",
+        "timeout_seconds": 1800, ... (all remaining fields of 3.3 - 3.5)
+      }
+    }
+
+  * The two sections are only a way to group the keys: the keys of both sections (and any key outside them)
+    are merged. A key given twice (e.g. "workers" in "common" and at the top) is an error.
+  * Switching to another tap normally means changing Section A only: copy the file (see
+    configs/config_tap_<name>/benchmark_config.json for ready-made ones) and change "tap" and the limits.
+  * Keys starting with "_" (e.g. "_comment") are ignored, also inside the sections.
+
 Rules:
   * Every field is OPTIONAL. Missing fields use the default shown.
-  * Keys starting with "_" are ignored (use "_comment").
   * An UNKNOWN key is rejected with a message listing the valid keys, so a typo cannot silently do nothing.
   * Command-line options override the file (PART 4). Where each value came from (default / config-file / cli)
     is saved in results/<run>/execution_summary.json and config_used.json.
-  * Tap names used as keys (in "tap_record_limits", "stream_record_limits", "tap_max_streams") may be the
-    registry name or an alias.
+  * Tap names used as keys (in "tap_record_limits", "stream_record_limits", "tap_max_streams", "tap_streams")
+    may be the registry name or an alias.
   * Invalid values stop the run with exit code 2 before anything is created.
 
 Example (the shipped default file, abridged):
     {
-      "workers": [1, 2, 4, 6, 8, 10],
-      "enabled_taps": ["tap-jira", "tap-oracle-fusion", "tap-sap-success-factor", "tap-activecampaign", "tap-chargify"],
-      "timeout_seconds": 1800,
-      "stream_timeout_seconds": 1800,
-      "tap_record_limits": { "tap-oracle-fusion": 200 },
-      "tap_max_streams": { "tap-oracle-fusion": 8 },
-      "schedule_order": "longest_first"
+      "tap_specific": {
+        "enabled_taps": ["tap-jira", "tap-oracle-fusion", "tap-sap-success-factor", "tap-activecampaign", "tap-chargify"],
+        "tap_record_limits": { "tap-oracle-fusion": 200 },
+        "tap_max_streams": { "tap-oracle-fusion": 8 }
+      },
+      "common": {
+        "execution_mode": "full_catalog", "iterations": 1, "workers": [1, 2, 4, 6, 8, 10],
+        "timeout_seconds": 1800, "stream_timeout_seconds": 1800, "schedule_order": "longest_first"
+      }
     }
+
+3.0  Which streams run, and how (execution mode, explicit streams, iterations)
+------------------------------------------------------------------------------
+execution_mode                                                                         default "full_catalog"
+  Meaning   : how the streams of the catalog are executed.
+  Values    : "full_catalog"     - DEFAULT, the behaviour of earlier versions: for every worker count N all selected
+                                   streams run together (N workers share the streams).
+              "stream_by_stream" - every selected stream is benchmarked ALONE: for every stream, the whole worker-count
+                                   sweep runs against only that stream, in its own folder with its own logs, errors,
+                                   stream results and reports. A stream together with the child streams the tap emits
+                                   through it is one unit (e.g. issues + issue_comments + changelogs).
+              "both"             - the full-catalog execution first, then every stream alone (this is what the
+                                   "full catalog vs individual streams" comparison of the consolidated report needs).
+  Impact    : see the cost note in 1.6. In stream_by_stream mode there is one work unit per execution, so worker
+              counts above 1 cannot add concurrency and the parallelism verdict is N/A.
+  Example   : "execution_mode": "stream_by_stream"
+  CLI       : --execution-mode stream_by_stream
+
+streams                                                                                default [] (= all selected)
+  Meaning   : explicit list of streams to benchmark. Applies to every tap that runs; use tap_streams for per-tap lists.
+  Values    : list of stream ids as they appear in the catalog, e.g. ["projects", "users"]. An unknown name stops
+              that tap (status SKIPPED_INVALID_CONFIG, the message lists the streams of the catalog) before any API call.
+  Impact    : exactly the listed streams are selected for this benchmark: a stream that is unselected in the tap's
+              catalog is selected anyway, every other stream is not run. If a listed stream is a child stream, its parent
+              is added (the tap needs it) and the report says so. The tap's own catalog file is never changed. Works with
+              every execution_mode: with full_catalog the listed streams run together ("custom" execution), with
+              stream_by_stream each listed stream runs alone.
+  Example   : "streams": ["projects", "users", "issues", "groups"]
+  CLI       : --streams projects users issues groups
+
+tap_streams                                                                            default {}
+  Meaning   : the same per tap: {"tap-name": ["stream", ...]}. Wins over "streams" for that tap.
+  Example   : "tap_streams": { "tap-jira": ["projects", "users"] }
+
+iterations                                                                             default 1
+  Meaning   : how many times every execution is repeated.
+  Values    : integer >= 1.
+  Impact    : each repetition is its own execution with its own folder (suffix __iter<k>) and logs, so nothing is
+              overwritten; the consolidated report shows time and records as medians and adds a run-to-run variation
+              table. Use it when the API timing is inconsistent (the report flags this as PROVISIONAL).
+  Example   : "iterations": 3
+  CLI       : --iterations 3
 
 3.1  What to run
 ----------------
@@ -529,8 +629,8 @@ log_level                                                                       
 
 results_dir  /  logs_dir                                                               default <framework>/results and <framework>/logs
   Meaning   : where run folders and raw logs are created.
-  Values    : folder path. In the config file a relative path is taken relative to the folder you start the
-              command from, so prefer absolute paths there (on the command line the path is made absolute).
+  Values    : folder path. In the config file a relative path is relative to the parallelism-benchmark folder
+              (so "results" and "logs" work from any directory); on the command line it is relative to where you run it.
   CLI       : --results-dir D:\bench\results,  --logs-dir D:\bench\logs
 
 registry_path                                                                          default <framework>/configs/tap_registry.json
@@ -577,6 +677,9 @@ Precedence everywhere: command line  >  config file  >  built-in default.
   --registry PATH             tap_registry.json to use (default configs/tap_registry.json)
   --workers N [N ...]         worker counts (1 is always added)
   --taps / --tap NAME [...]   taps to run (registry name, alias or short name)
+  --execution-mode MODE       full_catalog (default) | stream_by_stream | both
+  --streams STREAM [...]      explicit stream list (overrides streams / tap_streams of the file)
+  --iterations N              repeat every execution N times, each in its own folder
   --record-limit N            uniform per-stream record limit (overrides all limits in the file)
   --no-record-limit           ignore all record limits from the file
   --tap-record-limit TAP=N    per-tap record limit (repeatable)

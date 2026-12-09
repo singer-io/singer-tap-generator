@@ -9,7 +9,7 @@ It only **measures**. It never changes a tap (no tap code, config, catalog, comm
 > every field of `configs/tap_registry.json` and `configs/benchmark_config.json` (meaning, mandatory/optional, accepted values, impact, example).
 > This README explains what the framework does, how to run it and how to read the results, and does not repeat the field reference.
 
-**Contents:** [Quick start](#quick-start) · [Set the number of workers](#how-to-set-the-number-of-workers) · [How it works](#how-it-works) · [Main components](#main-components) · [Setup](#setup) · [Configure](#configure) ·
+**Contents:** [Quick start](#quick-start) · [Execution modes](#execution-modes-and-stream-selection) · [Set the number of workers](#how-to-set-the-number-of-workers) · [How it works](#how-it-works) · [Main components](#main-components) · [Setup](#setup) · [Configure](#configure) ·
 [Run](#run) · [Read the results](#read-the-results) · [Troubleshooting](#troubleshooting) · [Add a tap](#add-a-new-tap) · [Limitations](#limitations)
 
 ---
@@ -23,6 +23,8 @@ python benchmark.py --list-taps                            # taps known to the r
 python benchmark.py --dry-run --tap jira                   # 1. check everything (incl. readiness probe), run nothing
 python benchmark.py --tap jira                             # 2. ONE COMMAND: benchmark Jira with the configured worker counts
 python benchmark.py --tap jira --workers 1 2 4 6 8 10      #    ... or choose the worker counts on the command line
+python benchmark.py --tap jira --execution-mode stream_by_stream   #    every stream benchmarked on its own (own folder each)
+python benchmark.py --tap jira --streams projects users    #    only these streams
 python benchmark.py                                        # 3. benchmark every enabled tap (see configs/benchmark_config.json)
 ```
 
@@ -35,6 +37,40 @@ management deliverables: **`parallelism_report.txt`** (executive summary, compar
 **`parallelism_report.csv`** (all metrics, one row per worker count), **`parallelism_report_columns.txt`** (what every CSV column means)
 and **`logs_<tap>/workers_<N>.log`** (one log per worker configuration, e.g. `logs_jira/workers_4.log`) and
 **`output_<tap>/workers_<N>_output.jsonl`** (the Singer output of that configuration's sync run, e.g. `output_jira/workers_4_output.jsonl`).
+When a session has several executions (stream-by-stream, explicit streams, iterations) each one has its own folder, and
+**`results/<run>/consolidated_report.txt` / `.csv`** compare all of them – see [Execution modes](#execution-modes-and-stream-selection).
+
+---
+
+## Execution modes and stream selection
+
+By default (`execution_mode: "full_catalog"`) every selected stream of the catalog runs together for each worker count – exactly as in earlier versions.
+Three settings change *what* is executed; each can be set in the config file or on the command line (CLI wins):
+
+| Setting / option | Values | Effect |
+|---|---|---|
+| `execution_mode` / `--execution-mode` | `full_catalog` (default) · `stream_by_stream` · `both` | `stream_by_stream`: the worker-count sweep runs against **one stream at a time** (a stream plus the child streams the tap emits through it), each in its own folder with its own logs, errors, stream results and reports. `both`: the full catalog first, then every stream alone. |
+| `streams` (or `tap_streams`) / `--streams a b c` | list of stream ids; `[]` = all selected | Benchmark **only these streams** (also streams that are unselected in the tap's catalog; a child stream adds its parent). Works with every mode. Unknown names stop the tap before any API call. The tap's catalog file is never changed. |
+| `iterations` / `--iterations N` | integer ≥ 1 (default 1) | Repeat every execution N times, each in its own `__iter<k>` folder; the consolidated report adds medians and a run-to-run variation table. |
+
+Every execution gets a folder whose name says what it contains – plain `<tap>/` is the default (full catalog, all selected streams, one iteration):
+
+```text
+results/<run>/
+├── tap-jira/                                        default: full catalog, all selected streams
+├── tap-jira__full_catalog__custom/                  full catalog limited to the explicit stream list
+├── tap-jira__stream_by_stream__users/               one stream (+ its child streams) on its own
+├── tap-jira__stream_by_stream__users__iter2/        iteration 2 of it (only when iterations > 1)
+├── consolidated_report.txt / .csv                   ALL executions of the session in one place
+├── consolidated_stream_results.csv / consolidated_errors.csv
+└── parallelism_report.txt / .csv, worker_comparison.csv, execution_summary.json, config_used.json
+logs/tap-jira/<run>/[stream_by_stream__users/]workers_<N>.log      original logs, one folder per execution
+```
+
+> **Stream-by-stream measures the stream, not parallelism.** One stream is one work unit, so worker counts above 1 cannot run it faster (`effective_workers = 1`);
+> the parallelism verdict of such an execution is **N/A** (never a misleading NO) and differences between worker counts are run-to-run variation.
+> Use it for the time, errors and throttling of each stream on its own; use `full_catalog` (or `both`) to find the best worker count.
+> Cost: every stream × every worker count × iterations – check with `--dry-run`, which lists the executions and the number of tap processes.
 
 ---
 
@@ -126,13 +162,13 @@ so the best possible speedup is roughly 143 ÷ 41 ≈ 3.5×. With 4 workers you 
 | `benchmark.py` | command-line entry point: plans the runs, executes every worker count, writes all reports |
 | `config.py` | reads `benchmark_config.json` and the command line, validates them, resolves record limits and stream sampling |
 | `tap_registry.py` | reads `tap_registry.json`, offline pre-flight checks of each tap, parses the tap's sync command |
-| `catalog_utils.py`, `adapters.py` | split the selected streams into work units (a stream + its children); the process-isolation adapter |
+| `catalog_utils.py`, `scopes.py`, `adapters.py` | split the selected streams into work units (a stream + its children), apply an explicit stream list; the execution scopes (full catalog / one stream / iteration) and their folder names; the process-isolation adapter |
 | `probe.py`, `worker_support/worker_runner.py` | readiness probe; the launcher that runs the tap inside its own venv and records HTTP, retries, CPU and memory |
 | `executor.py` | worker pool and per-process execution, timeouts, record-limit enforcement, run logs |
 | `metrics.py`, `error_analyzer.py` | turn the measurements into run metrics; classify errors; hide secrets |
 | `decision.py`, `insights.py` | safety checks against the 1-worker run and the worker recommendation; plain-language findings |
 | `output_merger.py` | merges the per-stream Singer outputs and checks them |
-| `report_generator.py`, `management_report.py`, `worker_reports.py` | the TXT/CSV reports: tap report, management CSV and column dictionary, per-worker-count folders |
+| `report_generator.py`, `management_report.py`, `worker_reports.py`, `consolidated_report.py` | the TXT/CSV reports: tap report, management CSV and column dictionary, per-worker-count folders, and the session-wide consolidated report |
 | `results_store.py`, `compare_runs.py` | result folders and `latest.json`; compare two runs |
 | `configs/` | `tap_registry.json`, `benchmark_config.json`, `config_tap_<name>/benchmark_config.json`, `config_guide.txt` (see [`configs/config_guide.txt`](configs/config_guide.txt)) |
 | `tests/` | unit and end-to-end tests with a fake tap and a local fake API (no external services) |
@@ -191,19 +227,26 @@ Two JSON files control everything. **Every field is explained in [`configs/confi
 | File | Answers | Typical change |
 |---|---|---|
 | `configs/tap_registry.json` | *Where is each tap and how is it run?* (repo, config/catalog/command paths, catalog strategy, work-unit rules) | add a tap (see [Add a new tap](#add-a-new-tap)) |
-| `configs/benchmark_config.json` (or your own file via `--config`) | *What to run?* (worker counts, taps, record limits, stream sampling, timeouts, thresholds) | change `workers`, add a record limit |
+| `configs/benchmark_config.json` (or your own file via `--config`) | *What to run?* One file, two sections: **`tap_specific`** on top (tap, explicit streams, record limits, stream sampling) and **`common`** below (execution mode, iterations, worker counts, output folders, logging, timeouts, thresholds) | switch tap = edit the top section only; change `workers`, add a record limit |
 
 **Command-line options override the file.** Unknown keys are rejected, so a typo can't silently do nothing. Where each value came from (default / file / CLI) is stored in `execution_summary.json`.
-Example of the shipped `benchmark_config.json` (abridged):
+Example of the shipped `benchmark_config.json` (abridged; the older flat layout without sections still works):
 
 ```json
 {
-  "workers": [1, 2, 4, 6, 8, 10],
-  "enabled_taps": ["tap-jira", "tap-oracle-fusion", "tap-sap-success-factor", "tap-activecampaign", "tap-chargify"],
-  "timeout_seconds": 1800,
-  "tap_record_limits": { "tap-oracle-fusion": 200 },
-  "tap_max_streams":   { "tap-oracle-fusion": 8 },
-  "schedule_order": "longest_first"
+  "tap_specific": {
+    "enabled_taps": ["tap-jira", "tap-oracle-fusion", "tap-sap-success-factor", "tap-activecampaign", "tap-chargify"],
+    "streams": [],
+    "tap_record_limits": { "tap-oracle-fusion": 200 },
+    "tap_max_streams":   { "tap-oracle-fusion": 8 }
+  },
+  "common": {
+    "execution_mode": "full_catalog",
+    "iterations": 1,
+    "workers": [1, 2, 4, 6, 8, 10],
+    "results_dir": "results", "logs_dir": "logs", "log_level": "INFO",
+    "timeout_seconds": 1800, "schedule_order": "longest_first"
+  }
 }
 ```
 
@@ -235,13 +278,17 @@ python benchmark.py --tap activecampaign --workers 1 2 3
 python benchmark.py --tap chargify --record-limit 300
 python benchmark.py --tap oracle-fusion --workers 1 2 --record-limit 100 --max-streams 4
 python benchmark.py --config configs\config_tap_jira\benchmark_config.json --tap jira   # settings file of one tap
+python benchmark.py --tap jira --execution-mode stream_by_stream                       # every stream on its own
+python benchmark.py --tap jira --execution-mode both --iterations 3                    # full catalog + every stream, 3 times
+python benchmark.py --tap jira --streams projects users issues                         # explicit stream list
+python benchmark.py --dry-run --tap jira --execution-mode stream_by_stream             # list the executions and their cost
 python benchmark.py --dry-run                                # checks + plan, executes nothing
 python benchmark.py --list-taps
 python compare_runs.py --list                                # list finished runs
 python compare_runs.py RUN_A latest --tap tap-jira           # compare two runs (ids or "latest")
 ```
 
-Other options: `--timeout`, `--stream-timeout`, `--stop-on-failure`, `--stop-on-unstable`, `--schedule catalog`, `--native-baseline`,
+Other options: `--execution-mode`, `--streams`, `--iterations`, `--timeout`, `--stream-timeout`, `--stop-on-failure`, `--stop-on-unstable`, `--schedule catalog`, `--native-baseline`,
 `--skip-env-check`, `--results-dir`, `--logs-dir`, `--log-level`, `--run-id`, `--config`, `--registry`. Run `python benchmark.py --help` for all of them
 (full list with the matching config fields: `config_guide.txt`, part 4).
 
@@ -258,12 +305,16 @@ A run folder is never reused or overwritten.
 results/
 ├── latest.json                          points to the newest successful run
 └── 2026-11-19_14-51-18/                 one folder per run
-    ├── parallelism_report.txt           overview of ALL taps: one verdict per tap (start here)
-    ├── parallelism_report.csv           overview: one row per tap
+    ├── parallelism_report.txt           overview of the session: one verdict per execution (start here)
+    ├── parallelism_report.csv           overview: one row per execution
+    ├── consolidated_report.txt          ALL executions in one report (see below)
+    ├── consolidated_report.csv          one row per execution and worker count (same columns as the tap CSV)
+    ├── consolidated_stream_results.csv  one row per stream, worker count and execution
+    ├── consolidated_errors.csv          every error / throttle event / failed stream of every execution
     ├── execution_summary.json           machine-readable summary and decisions
     ├── config_used.json                 the settings used for this run
-    ├── worker_comparison.csv            plain-word comparison of every tap and worker count (friendly column names)
-    ├── tap-chargify/                    ONE FOLDER PER TAP (same layout for every tap)
+    ├── worker_comparison.csv            plain-word comparison of every execution and worker count (friendly column names)
+    ├── tap-chargify/                    ONE FOLDER PER EXECUTION (same layout for every execution; the default one is named after the tap)
     │   ├── parallelism_report.txt       management report: executive summary, results table, impact analysis, recommendation, details
     │   ├── parallelism_report.csv       every metric, one row per worker count, machine-readable (snake_case columns)
     │   ├── parallelism_report_columns.txt  what each CSV column means: unit, measured/derived, how calculated, how to read it
@@ -275,11 +326,26 @@ results/
     │   ├── errors.csv                   every HTTP error, throttle signal and failed stream
     │   └── artifacts/                   merged Singer output, per-stream stderr and HTTP events
     ├── tap-jira/ ...
+    ├── tap-jira__stream_by_stream__users/ ...   other executions: <tap>__<mode>__<scope>[__iter<k>]/ (see Execution modes)
     └── tap-oracle-fusion/ ...
-logs/<tap>/<run>/workers_<N>.log         the original run logs (never overwritten: a new folder per run)
+logs/<tap>/<run>/workers_<N>.log         the original run logs (never overwritten: a new folder per run; other executions in a sub-folder)
 ```
 
 Taps that were skipped (invalid configuration, broken environment) also get a folder, with a report that explains why.
+
+### The consolidated report (`consolidated_report.txt`)
+One report for the whole session – use it to compare executions without opening their folders:
+
+| Section | What it shows |
+|---|---|
+| **1. SUMMARY** | executions, runs, successes/partials/failures; fastest worker count and the recommendation per tap and mode |
+| **2. EXECUTIONS** | one line per execution: folder, mode, scope, iteration, worker counts, recommended count, fastest run, records, result |
+| **3. COMPARISON BY WORKER COUNT** | time, records, records/s, speed-up, HTTP 429, throttling, retries, errors, failed streams per worker count (medians over iterations; stream-by-stream times are summed over all streams) |
+| **4. FULL CATALOG VS INDIVIDUAL STREAMS** | (when both modes ran) the full-catalog time against the sum of all single-stream times at 1 worker |
+| **5. INDIVIDUAL STREAM PERFORMANCE** | every stream's time by worker count, slowest first, alone and inside the full-catalog runs |
+| **6. SUCCESS AND FAILURE** · **7. ERRORS** | every non-successful run with its failed streams; error/throttle events grouped by category, HTTP status and message |
+| **8. PARALLELISM IMPACT** | whether and from which worker count rate limiting/throttling appeared; API request rate per worker count |
+| **9. RUN-TO-RUN VARIATION** | (iterations > 1) fastest / median / slowest time and spread per worker count |
 
 ### The tap report (`<tap>/parallelism_report.txt`)
 Read it top to bottom and stop whenever you have what you need:
@@ -303,7 +369,7 @@ The column list is defined once in `management_report.py` (`COLUMNS`), so the CS
 
 | Columns | Content |
 |---|---|
-| `tap_name`, `run_id`, `worker_count`, `effective_workers`, `start_time`, `end_time` | identity of the row |
+| `tap_name`, `run_id`, `selection_mode`, `scope`, `iteration`, `results_folder`, `worker_count`, `effective_workers`, `start_time`, `end_time` | identity of the row (which execution and worker count it belongs to) |
 | `execution_duration_seconds`, `speedup_vs_1_worker`, `time_saved_vs_1_worker_percent`, `parallel_efficiency_percent` | speed |
 | `total_records`, `throughput_records_per_second`, `streams_*`, `records_in_failed_streams`, `failed_records` | volume and completeness |
 | `api_requests_*`, `api_avg_response_ms`, `api_max_response_ms`, `http_429_count`, `throttling_events`, `retry_attempts`, `retry_delay_total_seconds`, `http_4xx/5xx_count`, `timeout_count`, `error_count` | API behaviour and reliability |
@@ -325,7 +391,7 @@ A blank cell means "not measurable" – nothing is invented.
 
 | Column | Answers | Level |
 |---|---|---|
-| `can_parallel_extraction_be_done` | **Does it work in parallel?** `YES` = at least one parallel run passed every check | tap |
+| `can_parallel_extraction_be_done` | **Does it work in parallel?** `YES` = at least one parallel run passed every check; `N/A` = the execution has a single work unit (stream-by-stream), so it cannot be judged | tap |
 | `max_workers_successfully_tested` | **How many workers worked?** most workers that really ran at once in a run that passed every check (never more than the tap has streams) | tap |
 | `max_recommended_workers_without_rate_limit` | **How many workers without rate limits?** highest count with no rate-limit signal at it or below | tap |
 | `worker_count` | workers you asked for in this run (`effective_workers` = how many could really run at once: never more than the tap's number of streams) | row |

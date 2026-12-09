@@ -72,7 +72,7 @@ def _report_lines(section: TapSection, row: Dict[str, Any], base_row: Optional[D
     width = WIDTH
     effective = row.get("effective_workers")
     lines = ["=" * width, ("WORKER COUNT REPORT: %s with %d worker%s" % (
-        section.tap_name, workers, "" if workers == 1 else "s")).center(width), "=" * width, "",
+        section.label, workers, "" if workers == 1 else "s")).center(width), "=" * width, "",
              "Run ID                  : %s" % run_id,
              "Workers requested       : %d" % workers,
              "Streams that ran at once: %s (at most %s)" % (_fmt(row.get("max_observed_concurrency")), _fmt(effective)),

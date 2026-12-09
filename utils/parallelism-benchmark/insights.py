@@ -33,6 +33,10 @@ def recommendation_lines(section: Any) -> List[str]:
     if section.skipped or decision is None:
         return ["No recommendation: the tap was not benchmarked."]
     recommended = decision.recommended_workers
+    if decision.can_parallel == "N/A":
+        return ["Not applicable: this execution has a single work unit.",
+                "Why: one stream cannot be split over several workers, so extra workers stay idle. Run the full-catalog mode "
+                "(execution_mode: full_catalog) to find the best worker count for the whole tap."]
     base = next((r for r in rows if int(r["worker_count"]) == 1), None)
     best = next((r for r in rows if int(r["worker_count"]) == recommended), None)
     if decision.can_parallel == "YES" and recommended > 1 and best is not None and base is not None:

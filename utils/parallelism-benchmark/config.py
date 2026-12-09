@@ -17,6 +17,11 @@ RESULTS_DIR = os.path.join(FRAMEWORK_DIR, "results")
 LOGS_DIR = os.path.join(FRAMEWORK_DIR, "logs")
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 SCHEDULE_ORDERS = ("catalog", "longest_first")
+# full_catalog: all selected streams together (default); stream_by_stream: every stream on its own; both: the two in one session.
+EXECUTION_MODES = ("full_catalog", "stream_by_stream", "both")
+# Optional grouping of the config file: tap-specific settings on top, common settings below. Both sections are
+# flattened, so the older flat layout keeps working.
+CONFIG_SECTIONS = ("tap_specific", "common")
 
 # Config-file spellings that are accepted for a canonical key.
 CONFIG_ALIASES = {"record_limit": "default_record_limit"}
@@ -82,7 +87,12 @@ class BenchmarkConfig:
     baseline_fail_fast: int = 3
     max_streams: Optional[int] = None
     tap_max_streams: Dict[str, int] = field(default_factory=dict)
+    execution_mode: str = "full_catalog"
+    iterations: int = 1
+    streams: List[str] = field(default_factory=list)                    # explicit stream list (every tap that runs)
+    tap_streams: Dict[str, List[str]] = field(default_factory=dict)     # explicit stream list per tap (wins over streams)
     sources: Dict[str, str] = field(default_factory=dict)
+    cli_streams: List[str] = field(default_factory=list)
     # CLI-only record-limit layers (kept separate so precedence is explicit)
     cli_record_limit: Optional[int] = None
     cli_no_record_limit: bool = False
@@ -95,6 +105,17 @@ class BenchmarkConfig:
     @property
     def effective_stream_timeout(self) -> int:
         return self.stream_timeout_seconds or self.timeout_seconds
+
+    def streams_for(self, tap: str, canonical: Callable[[str], str] = lambda n: n) -> Optional[List[str]]:
+        """Explicit stream list for a tap, or None for "every selected stream of the catalog".
+
+        Precedence: CLI --streams > tap_streams[tap] > streams."""
+        if self.cli_streams:
+            return list(self.cli_streams)
+        per_tap = {canonical(k): v for k, v in self.tap_streams.items()}
+        if tap in per_tap:
+            return list(per_tap[tap])
+        return list(self.streams) or None
 
     def public_dict(self) -> Dict[str, Any]:
         """Configuration as recorded in the results summary (includes where each value came from)."""
@@ -233,6 +254,37 @@ def _normalise_workers(values: Any) -> List[int]:
     return sorted(cleaned)
 
 
+def _stream_list(value: Any, label: str) -> List[str]:
+    if not isinstance(value, list) or any(not isinstance(s, str) or not s.strip() for s in value):
+        raise ConfigError("%s must be a list of stream names (got %r)" % (label, value))
+    return list(dict.fromkeys(s.strip() for s in value))
+
+
+def flatten_sections(raw: Dict[str, Any], path: str) -> Dict[str, Any]:
+    """Merge the optional ``tap_specific`` / ``common`` sections (and the flat layout) into one dict.
+
+    ``tap`` is accepted as a shorter spelling of ``enabled_taps`` (a name or a list of names)."""
+    flat: Dict[str, Any] = {}
+
+    def put(key: str, value: Any) -> None:
+        if key == "tap":
+            key, value = "enabled_taps", ([value] if isinstance(value, str) else value)
+        if key in flat:
+            raise ConfigError("key %r is given twice in %s" % (key, path))
+        flat[key] = value
+
+    for key, value in raw.items():
+        if key in CONFIG_SECTIONS:
+            if not isinstance(value, dict):
+                raise ConfigError("section %r in %s must be a JSON object" % (key, path))
+            for inner_key, inner_value in value.items():
+                if not inner_key.startswith("_"):
+                    put(inner_key, inner_value)
+        elif not key.startswith("_"):
+            put(key, value)
+    return flat
+
+
 def validate_config(config: BenchmarkConfig) -> None:
     config.workers = _normalise_workers(config.workers)
     _positive_int(config.timeout_seconds, "timeout_seconds")
@@ -263,6 +315,14 @@ def validate_config(config: BenchmarkConfig) -> None:
         raise ConfigError("tap_max_streams must be an object {tap: N}")
     config.tap_max_streams = {str(k): _positive_int(v, "tap_max_streams[%s]" % k) for k, v in config.tap_max_streams.items()}
     config.baseline_fail_fast = _positive_int(config.baseline_fail_fast, "baseline_fail_fast")
+    if config.execution_mode not in EXECUTION_MODES:
+        raise ConfigError("execution_mode must be one of %s (got %r)" % (", ".join(EXECUTION_MODES), config.execution_mode))
+    config.iterations = _positive_int(config.iterations, "iterations")
+    config.streams = _stream_list(config.streams, "streams")
+    if not isinstance(config.tap_streams, dict):
+        raise ConfigError("tap_streams must be an object {tap: [stream, ...]}")
+    config.tap_streams = {str(k): _stream_list(v, "tap_streams[%s]" % k) for k, v in config.tap_streams.items()}
+    config.cli_streams = _stream_list(config.cli_streams, "--streams")
     if not isinstance(config.check_environment, bool):
         raise ConfigError("check_environment must be true or false")
     config.log_level = str(config.log_level).upper()
@@ -282,6 +342,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--taps", "--tap", dest="taps", nargs="+",
                         help="tap names to run, e.g. --tap jira or --taps tap-jira tap-chargify "
                              "(default: enabled_taps from the config)")
+    parser.add_argument("--execution-mode", choices=EXECUTION_MODES,
+                        help="full_catalog (default): all selected streams together for each worker count; "
+                             "stream_by_stream: every stream benchmarked on its own in its own folder; "
+                             "both: the two in one session")
+    parser.add_argument("--iterations", type=int, metavar="N",
+                        help="repeat every execution N times, each in its own folder (default 1)")
+    parser.add_argument("--streams", nargs="+", metavar="STREAM",
+                        help="benchmark only these streams (explicit list; overrides streams / tap_streams of the config)")
     parser.add_argument("--record-limit", type=int, metavar="N",
                         help="uniform per-stream record limit; overrides every record limit in the config file")
     parser.add_argument("--no-record-limit", action="store_true", help="disable all config-file record limits")
@@ -328,7 +396,7 @@ def load_config(args: argparse.Namespace) -> BenchmarkConfig:
     config = BenchmarkConfig()
     sources = {f.name: "default" for f in fields(config) if f.name != "sources"}
     cli_only = {"sources", "cli_record_limit", "cli_no_record_limit", "cli_tap_record_limits",
-                "cli_stream_record_limits", "cli_max_streams", "cli_all_streams", "cli_tap_max_streams"}
+                "cli_stream_record_limits", "cli_max_streams", "cli_all_streams", "cli_tap_max_streams", "cli_streams"}
     known = {f.name for f in fields(config)} - cli_only
     if args.config:
         if not os.path.isfile(args.config):
@@ -342,15 +410,18 @@ def load_config(args: argparse.Namespace) -> BenchmarkConfig:
                 raise ConfigError("config file %s is not valid JSON: %s" % (args.config, exc)) from exc
             if not isinstance(raw, dict):
                 raise ConfigError("config file %s must contain a JSON object" % args.config)
-            for key, value in raw.items():
-                if key.startswith("_"):
-                    continue
+            for key, value in flatten_sections(raw, args.config).items():
                 key = CONFIG_ALIASES.get(key, key)
                 if key not in known:
                     raise ConfigError("unknown key %r in %s (known keys: %s)" % (
                         key, args.config, ", ".join(sorted(known))))
                 setattr(config, key, value)
                 sources[key] = "config-file"
+            for key in ("results_dir", "logs_dir"):
+                # A relative folder in the config file is relative to the framework folder, not the current directory.
+                value = getattr(config, key)
+                if sources.get(key) == "config-file" and isinstance(value, str) and not os.path.isabs(value):
+                    setattr(config, key, os.path.normpath(os.path.join(FRAMEWORK_DIR, value)))
 
     def override(key: str, value: Any) -> None:
         setattr(config, key, value)
@@ -366,6 +437,13 @@ def load_config(args: argparse.Namespace) -> BenchmarkConfig:
         override("timeout_seconds", args.timeout)
     if args.stream_timeout:
         override("stream_timeout_seconds", args.stream_timeout)
+    if args.execution_mode:
+        override("execution_mode", args.execution_mode)
+    if args.iterations is not None:
+        override("iterations", args.iterations)
+    if args.streams:
+        config.cli_streams = list(args.streams)
+        sources["streams"] = "cli (--streams overrides streams / tap_streams)"
     if args.stop_on_failure:
         override("continue_on_stream_failure", False)
     if args.stop_on_unstable:

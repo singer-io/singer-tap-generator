@@ -82,6 +82,19 @@ COLUMNS: List[Column] = [
     Column("run_id", LABEL, "text", "Identifier of the benchmark run (timestamp).",
            "Generated when the run starts; also the name of the results folder.",
            "All rows with the same run_id were measured in the same run.", _key("run_id")),
+    Column("selection_mode", CONFIGURED, "full_catalog / stream_by_stream", "How the streams of this execution were selected.",
+           "full_catalog = all selected streams together for each worker count; stream_by_stream = one stream (with the "
+           "child streams the tap emits through it) benchmarked alone. Set with execution_mode / --execution-mode.",
+           "Only compare rows with the same selection_mode and scope.", _key("selection_mode")),
+    Column("scope", CONFIGURED, "text", "What was benchmarked: 'catalog' (all selected streams), 'custom' (the explicit stream "
+           "list) or the name of the single stream.", "Set by the execution mode and the streams list of the config file.",
+           "Together with selection_mode and iteration it identifies the execution.", _key("scope")),
+    Column("iteration", CONFIGURED, "number", "Repetition number of this execution (1 when iterations = 1).",
+           "Set with iterations / --iterations; every repetition runs in its own folder.",
+           "Rows of the same scope with different iterations show run-to-run variation.", _key("iteration")),
+    Column("results_folder", LABEL, "relative path", "Folder of this execution below the run folder.",
+           "<tap>[__<mode>__<scope>[__iter<k>]]; plain <tap> for the default full-catalog execution.",
+           "Open it for the full report, logs and errors of this row.", _key("results_folder")),
     Column("worker_count", CONFIGURED, "workers", "Number of parallel workers requested for this configuration.",
            "Set with --workers or the 'workers' list of the config file. Each worker extracts one stream at a time.",
            "1 is the sequential baseline every other row is compared with.", _key("worker_count")),
@@ -677,7 +690,18 @@ def management_lines(section: TapSection, meta: Dict[str, Any]) -> List[str]:
         return lines
     base = next((r for r in rows if int(r["worker_count"]) == 1), None)
     recommended = info["recommended"]
+    scope = section.scope
+    if scope.is_default:
+        covered = "all %d selected stream(s) of the catalog together" % (base.get("total_streams") if base else section.selected_streams)
+    elif scope.mode == "stream_by_stream":
+        covered = "the single stream '%s' alone (plus the child streams it emits)" % scope.name
+    else:
+        covered = "%s: %s" % ("the explicit stream list" if scope.name == "custom" else "all selected streams",
+                              ", ".join(section.custom_streams) if section.custom_streams else "all selected streams")
     lines += ["  What was benchmarked  : stream-level parallelism of %s (the unmodified tap)" % section.tap_name,
+              "  Execution             : %s mode, %s%s" % (
+                  scope.mode, covered, ", iteration %d of %d" % (scope.iteration, scope.iterations_total)
+                  if scope.iterations_total > 1 else ""),
               "  Dataset               : %d stream(s)%s; record limit: %s%s" % (
                   base.get("total_streams") if base else section.selected_streams,
                   " (%d not selected in the catalog)" % section.excluded_streams if section.excluded_streams else "",
@@ -686,12 +710,25 @@ def management_lines(section: TapSection, meta: Dict[str, Any]) -> List[str]:
               "  Worker counts tested  : %s" % ", ".join(str(int(r["worker_count"])) for r in rows),
               "  Run                   : %s (started %s)" % (meta.get("run_id"), meta.get("started")), ""]
     lines += ["  Overall finding:"] + _wrap(info["headline"], WIDTH, "    ") + [""]
-    lines.append("  RECOMMENDED WORKER COUNT: %s" % (recommended if recommended else "1 (no safe parallel setup found)"))
+    lines.append("  RECOMMENDED WORKER COUNT: %s" % ("n/a - single work unit, 1 worker is enough" if decision.can_parallel == "N/A"
+                                                    else recommended if recommended else "1 (no safe parallel setup found)"))
     fastest = _fastest(rows)
     if fastest is not None:
         lines.append("  Fastest configuration   : %s (%s)" % (_workers_text(int(fastest["worker_count"])),
                                                               _fmt(fastest.get("execution_duration_seconds"), " s", 1)))
     lines += ["", "  Key observations:"]
+    if decision.can_parallel == "N/A":
+        for text in ("Single work unit: no worker count above 1 can be busy, so parallelism is not assessed in this execution "
+                     "(see the full-catalog execution / consolidated_report.txt for the worker-count comparison).",
+                     "Time of this stream: %s at 1 worker (%s)." % (_fmt(base.get("execution_duration_seconds") if base else None,
+                                                                          " s", 1), _STATUS_TEXT.get(
+                         (base or {}).get("extraction_status"), "n/a")),
+                     "No rate limiting (HTTP 429) was observed." if not any(
+                         r.get("rate_limit_encountered") == "YES" for r in rows)
+                     else "Rate limiting WAS observed in at least one run - see the table below."):
+            lines += _bullet(text)
+        lines += [""] + _heading("2. BENCHMARK RESULTS TABLE") + results_tables(section) + [""]
+        return lines
     knee = _knee(rows)
     observations = []
     if knee is not None and int(knee["worker_count"]) > 1:
@@ -727,7 +764,7 @@ def final_summary(section: TapSection, tap_folder: str) -> List[str]:
     """Concise console summary printed at the end of the run."""
     info = tap_summary(section)
     rows = pool_rows(section)
-    lines = ["", "=" * 70, "BENCHMARK SUMMARY: %s" % section.tap_name, "=" * 70]
+    lines = ["", "=" * 70, "BENCHMARK SUMMARY: %s" % section.label, "=" * 70]
     if section.skipped or not rows:
         lines.append("Not benchmarked: " + "; ".join(section.skip_reasons or ["see the report"]))
     else:

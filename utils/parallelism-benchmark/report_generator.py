@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from config import utc_iso
 from decision import Decision
+from scopes import ExecutionScope
 from insights import (pool_rows as _pool_rows, recommendation_lines, request_share_429, requests_per_second,
                       tap_insights)
 
@@ -39,16 +40,18 @@ CSV_COLUMNS = [
     "api_requests_after_limit", "network_error_count", "throttle_log_mentions", "http_status_counts",
     "detected_rate_limit_headers", "rate_limit_near_count", "rate_limit_min_remaining", "records_match_baseline",
     "longest_unit_seconds", "longest_unit_name", "avg_process_startup_seconds", "skipped_stream_names", "notes",
-    "log_file", "output_file",
+    "log_file", "output_file", "selection_mode", "scope", "iteration", "results_folder",
 ]
 
 STREAM_COLUMNS = ["tap_name", "stream_name", "worker_count", "worker_id", "start_time", "end_time",
                   "duration_seconds", "records_extracted", "record_limit", "stream_status", "http_429_count",
                   "retry_count", "throttling_count", "error_category", "error_message", "overlapped_with_other_stream",
-                  "work_unit", "metrics_scope", "timing_basis", "api_requests_after_limit"]
+                  "work_unit", "metrics_scope", "timing_basis", "api_requests_after_limit",
+                  "selection_mode", "scope", "iteration", "results_folder"]
 
 ERROR_COLUMNS = ["tap_name", "stream_name", "worker_id", "worker_count", "timestamp", "category", "http_status",
-                 "message", "retry_count", "stream_eventually_succeeded", "source", "url"]
+                 "message", "retry_count", "stream_eventually_succeeded", "source", "url",
+                 "selection_mode", "scope", "iteration", "results_folder"]
 
 DECISION_SCOPE = "TAP_LEVEL (can_parallel, max_workers_*, recommended, evaluation_status): same value on every row of " \
                  "this tap, derived from all worker counts; worker_count, rate_limit_encountered, extraction_status and " \
@@ -71,10 +74,34 @@ class TapSection:
     errors: List[Any] = field(default_factory=list)
     decision: Optional[Decision] = None
     rate_limit_info: str = "UNKNOWN"
+    scope: ExecutionScope = field(default_factory=ExecutionScope)
+    custom_streams: List[str] = field(default_factory=list)      # explicit stream list this execution was limited to
+    has_logs: bool = False                                       # logs_<tap>/ was written (set by the report writer)
+    has_output: bool = False                                     # output_<tap>/ was written (set by the report writer)
+
+    def scope_fields(self) -> Dict[str, Any]:
+        return {"selection_mode": self.scope.mode, "scope": self.scope.name, "iteration": self.scope.iteration,
+                "results_folder": self.rel_folder}
 
     @property
     def skipped(self) -> bool:
         return self.status.startswith("SKIPPED")
+
+    @property
+    def rel_folder(self) -> str:
+        """Folder of this execution below the run folder (plain ``<tap>`` for the default scope)."""
+        return self.scope.folder(self.tap_name)
+
+    @property
+    def label(self) -> str:
+        """Unique, human-readable name of this execution (the tap name for the default scope)."""
+        return self.scope.label(self.tap_name)
+
+    def stamp_rows(self) -> None:
+        """Tell every row which execution it belongs to (columns selection_mode, scope, iteration, results_folder)."""
+        for row in self.rows:
+            for key, value in self.scope_fields().items():
+                row.setdefault(key, value)
 
 
 def skipped_row(tap_name: str, status: str, reasons: Sequence[str], run_id: str, rate_limit: str = "UNKNOWN") -> Dict[str, Any]:
@@ -118,7 +145,7 @@ def write_stream_csv(path: str, sections: Sequence[TapSection]) -> int:
                     "throttling_count": _csv_value(r.throttling), "error_category": r.error_category,
                     "error_message": r.error_message, "overlapped_with_other_stream": r.overlapped,
                     "work_unit": r.unit_id, "metrics_scope": r.metrics_scope, "timing_basis": r.timing_basis,
-                    "api_requests_after_limit": r.api_requests_after_limit})
+                    "api_requests_after_limit": r.api_requests_after_limit, **section.scope_fields()})
                 count += 1
     return count
 
@@ -130,7 +157,7 @@ def write_error_csv(path: str, sections: Sequence[TapSection]) -> int:
         writer.writeheader()
         for section in sections:
             for error in section.errors:
-                writer.writerow({k: _csv_value(v) for k, v in error.as_dict().items()})
+                writer.writerow({**{k: _csv_value(v) for k, v in error.as_dict().items()}, **section.scope_fields()})
                 count += 1
     return count
 
@@ -139,7 +166,10 @@ def write_summary_json(path: str, meta: Dict[str, Any], sections: Sequence[TapSe
     taps = []
     for section in sections:
         taps.append({
-            "tap_name": section.tap_name, "status": section.status, "skip_reasons": section.skip_reasons,
+            "tap_name": section.tap_name, "execution": section.label, "selection_mode": section.scope.mode,
+            "scope": section.scope.name, "iteration": section.scope.iteration, "results_folder": section.rel_folder,
+            "explicit_streams": section.custom_streams,
+            "status": section.status, "skip_reasons": section.skip_reasons,
             "selected_streams": section.selected_streams, "excluded_streams": section.excluded_streams,
             "excluded_stream_names": section.excluded_names, "record_limit": section.record_limit_text,
             "rate_limit_info": section.rate_limit_info, "notes": section.notes,
@@ -330,6 +360,12 @@ def tap_summary(section: TapSection) -> Dict[str, Any]:
         return info
     info["confidence"] = _CONFIDENCE_WORDS.get(decision.evaluation_status, decision.evaluation_status)
     last_reason = decision.reasons[-1] if decision.reasons else ""
+    if decision.can_parallel == "N/A":
+        info["verdict"] = "N/A"
+        info["headline"] = ("N/A - this execution has a single work unit (one stream), so worker counts above 1 cannot make "
+                            "it faster; it shows the time, errors and throttling of this stream on its own. Parallelism is "
+                            "judged in the full-catalog mode.")
+        return info
     if decision.can_parallel == "YES":
         info["verdict"] = "YES"
         if best is not None and recommended > 1 and best.get("speedup") is not None and base is not None:
@@ -361,7 +397,12 @@ def _row_comment(row: Dict[str, Any], recommended: int) -> str:
         return "Reference run: one stream at a time. Every other run is compared with this one."
     parts: List[str] = []
     speed = row.get("speedup")
-    if speed is None:
+    effective = row.get("effective_workers")
+    if effective not in (None, "") and int(effective) == 1:
+        parts.append("a single work unit cannot use more than one worker; the difference to the 1-worker run%s is run-to-run "
+                     "variation, not an effect of parallelism" % (" (%.2fx)" % speed if speed is not None else ""))
+        speed = None
+    elif speed is None:
         parts.append("no speedup computed (this run is not comparable with the 1-worker run)")
     elif speed >= 1:
         parts.append("%.2fx faster than 1 worker" % speed)
@@ -436,7 +477,7 @@ def _tap_csv_row(section: TapSection, row: Dict[str, Any], info: Dict[str, Any])
     is_baseline = _is_pool(row) and workers == 1
     recommended = info["recommended"]
     return {
-        "Tap": section.tap_name,
+        "Tap": section.label,
         "Can this tap run in parallel?": info["verdict"],
         "Recommended number of workers": _recommended_text(info),
         "Most workers that worked": decision.max_workers_successfully_tested if decision else 0,
@@ -501,7 +542,7 @@ def write_overview_csv(path: str, sections: Sequence[TapSection]) -> None:
             recommended = info["recommended"]
             sampled = any("SAMPLED" in note for note in section.notes)
             writer.writerow({
-                "Tap": section.tap_name, "Can this tap run in parallel?": info["verdict"],
+                "Tap": section.label, "Can this tap run in parallel?": info["verdict"],
                 "Confidence in this answer": info["confidence"],
                 "Recommended number of workers": _recommended_text(info),
                 "Most workers that worked": decision.max_workers_successfully_tested if decision else 0,
@@ -514,7 +555,7 @@ def write_overview_csv(path: str, sections: Sequence[TapSection]) -> None:
                 "Streams tested": _csv_value(base.get("total_streams")) if base else "",
                 "Record limit per stream": section.record_limit_text if not section.skipped else "",
                 "Sampled run?": ("Yes" if sampled else "No") if not section.skipped else "",
-                "Summary": info["headline"], "Details folder": section.tap_name + "/"})
+                "Summary": info["headline"], "Details folder": section.rel_folder + "/"})
 
 
 def _technical_lines(section: TapSection) -> List[str]:
@@ -610,8 +651,12 @@ def write_tap_txt(path: str, section: TapSection, meta: Dict[str, Any]) -> None:
     decision = section.decision
     base, best, recommended = info["base"], info["best"], info["recommended"]
     tested = not section.skipped and decision is not None
-    lines: List[str] = ["=" * width, ("PARALLELISM REPORT: %s" % section.tap_name).center(width), "=" * width, "",
+    lines: List[str] = ["=" * width, ("PARALLELISM REPORT: %s" % section.label).center(width), "=" * width, "",
                         "Run ID               : %s" % meta.get("run_id"),
+                        "Execution            : %s (%s: %s%s)" % (
+                            section.label, section.scope.mode, section.scope.name,
+                            ", iteration %d of %d" % (section.scope.iteration, section.scope.iterations_total)
+                            if section.scope.iterations_total > 1 else ""),
                         "Run started          : %s" % meta.get("started"),
                         "Worker counts tested : %s" % ", ".join(map(str, meta.get("workers", []))), ""]
     if tested:
@@ -690,7 +735,7 @@ def write_tap_txt(path: str, section: TapSection, meta: Dict[str, Any]) -> None:
     lines += _heading("HOW TO READ THIS REPORT") + ["  " + g for g in GLOSSARY] + [
         "", "  Timings come from one run per worker count and vary with API load; repeat before relying on exact numbers.", ""]
     lines += _heading("FILES")
-    lines += ["  In this folder (results/%s/%s/):" % (meta.get("run_id"), section.tap_name),
+    lines += ["  In this folder (results/%s/%s/):" % (meta.get("run_id"), section.rel_folder),
               "    parallelism_report.txt          this report",
               "    parallelism_report.csv          every metric, one row per worker count (spreadsheet / scripts)",
               "    parallelism_report_columns.txt  what every column of the CSV means (unit, source, how to read it)",
@@ -701,7 +746,10 @@ def write_tap_txt(path: str, section: TapSection, meta: Dict[str, Any]) -> None:
               "    stream_level_results.csv     one row per stream and worker count",
               "    errors.csv                   every HTTP error, throttle event and failed stream",
               "    artifacts/                   merged Singer output, per-stream stderr and HTTP events",
-              "  Raw run logs: logs/%s/%s/" % (section.tap_name, meta.get("run_id")), "=" * width, ""]
+              "  Raw run logs: logs/%s/%s/%s" % (section.tap_name, meta.get("run_id"),
+                                                 section.scope.log_suffix(section.tap_name)),
+              "  Every execution of the session (all scopes and iterations): consolidated_report.txt / .csv in the run folder.",
+              "=" * width, ""]
     with open(path, "w", encoding="utf-8", newline="\n") as handle:
         handle.write("\n".join(lines))
 
@@ -709,7 +757,7 @@ def write_tap_txt(path: str, section: TapSection, meta: Dict[str, Any]) -> None:
 def write_overview_txt(path: str, sections: Sequence[TapSection], meta: Dict[str, Any]) -> None:
     """One page for the whole run: a verdict per tap, with a pointer to each tap's own folder."""
     width = WIDTH
-    infos = {s.tap_name: tap_summary(s) for s in sections}
+    infos = {s.label: tap_summary(s) for s in sections}
     count = {v: sum(1 for i in infos.values() if i["verdict"] == v) for v in ("YES", "NO", "UNKNOWN", "NOT TESTED")}
     lines: List[str] = ["=" * width, "PARALLELISM BENCHMARK: OVERVIEW OF ALL TAPS".center(width), "=" * width, "",
                         "Run ID               : %s" % meta.get("run_id"),
@@ -726,17 +774,17 @@ def write_overview_txt(path: str, sections: Sequence[TapSection], meta: Dict[str
     lines += _heading("RESULT PER TAP")
     rows = []
     for section in sections:
-        info = infos[section.tap_name]
+        info = infos[section.label]
         base, best, recommended = info["base"], info["best"], info["recommended"]
         gain = best is not None and recommended > 1 and best.get("speedup") is not None
-        rows.append([section.tap_name, info["verdict"], recommended if info["verdict"] != "NOT TESTED" else "-",
+        rows.append([section.label, info["verdict"], recommended if info["verdict"] != "NOT TESTED" else "-",
                      _fmt(best.get("speedup"), "x") if gain else "-",
                      "%s -> %s" % (_fmt(base.get("execution_duration_seconds"), " s", 1),
                                   _fmt(best.get("execution_duration_seconds"), " s", 1)) if gain and base else "-",
                      _rate_limit_seen(section),
                      "Not tested" if section.skipped or section.decision is None
                      else _CONFIDENCE_SHORT.get(section.decision.evaluation_status, section.decision.evaluation_status),
-                     section.tap_name + "/"])
+                     section.rel_folder + "/"])
     lines += render_table(["Tap", "Parallel?", "Use workers", "Faster by", "Time (1 worker -> best)", "Rate limited?",
                            "Confidence", "Details in folder"], rows)
     lines += ["", "Taps tested: %d of %d.   YES: %d   NO: %d   UNKNOWN (re-run needed): %d   NOT TESTED: %d" % (
@@ -750,8 +798,8 @@ def write_overview_txt(path: str, sections: Sequence[TapSection], meta: Dict[str
 
     lines += _heading("ANSWER FOR EACH TAP")
     for section in sections:
-        lines.append("%s" % section.tap_name)
-        lines += _wrap(infos[section.tap_name]["headline"], width, "    ") + [""]
+        lines.append("%s" % section.label)
+        lines += _wrap(infos[section.label]["headline"], width, "    ") + [""]
 
     lines += _heading("COMPARISON BY NUMBER OF WORKERS (every tested tap)")
     shown = False
@@ -759,7 +807,7 @@ def write_overview_txt(path: str, sections: Sequence[TapSection], meta: Dict[str
         if section.skipped or section.decision is None or not _pool_rows(section):
             continue
         shown = True
-        recommended = infos[section.tap_name]["recommended"]
+        recommended = infos[section.label]["recommended"]
         compact = []
         for row in _pool_rows(section):
             workers = int(row["worker_count"])
@@ -771,7 +819,7 @@ def write_overview_txt(path: str, sections: Sequence[TapSection], meta: Dict[str
                 _fmt(request_share_429(row), "%", 1), _fmt(row.get("retry_count")), _fmt(row.get("timeout_count")),
                 _fmt(row.get("failed_streams")), _SAFE_WORDS.get(row.get("worker_count_safe"), "-"),
                 "<== BEST" if recommended and workers == recommended else ""])
-        lines.append("%s  (suggested: %s)" % (section.tap_name, "%d workers" % recommended if recommended else "keep 1 worker"))
+        lines.append("%s  (suggested: %s)" % (section.label, "%d workers" % recommended if recommended else "keep 1 worker"))
         lines += render_table(["Workers", "Time", "Faster by", "Time saved", "Rate limited?", "HTTP 429", "429 share",
                                "Retries", "Timeouts", "Failed streams", "Safe?", "Pick"], compact, "  ")
         for sentence in tap_insights(section)[:3]:
@@ -780,13 +828,13 @@ def write_overview_txt(path: str, sections: Sequence[TapSection], meta: Dict[str
     if not shown:
         lines += ["  No tap produced a worker comparison.", ""]
 
-    problem = [s for s in sections if infos[s.tap_name]["verdict"] in ("NO", "UNKNOWN", "NOT TESTED")]
+    problem = [s for s in sections if infos[s.label]["verdict"] in ("NO", "UNKNOWN", "NOT TESTED")]
     lines += _heading("WHY SOME TAPS ARE NOT A CLEAR YES")
     if not problem:
         lines += ["  Every tap was tested and parallel extraction works for all of them.", ""]
     for section in problem:
-        verdict = infos[section.tap_name]["verdict"]
-        lines.append("%s: %s" % (section.tap_name, {
+        verdict = infos[section.label]["verdict"]
+        lines.append("%s: %s" % (section.label, {
             "NO": "NO (conclusive)", "UNKNOWN": "UNKNOWN (not evidence against parallel extraction; fix the cause and re-run)",
             "NOT TESTED": "NOT TESTED (%s)" % section.status}[verdict]))
         reasons = section.skip_reasons if section.skipped else (section.decision.reasons if section.decision else [])
@@ -798,11 +846,14 @@ def write_overview_txt(path: str, sections: Sequence[TapSection], meta: Dict[str
     lines += _heading("WHERE TO FIND THINGS")
     lines += ["  This folder (results/%s/):" % meta.get("run_id"),
               "    parallelism_report.txt   this overview",
-              "    parallelism_report.csv   one row per tap",
+              "    parallelism_report.csv   one row per tap (or per execution when several scopes/iterations ran)",
+              "    consolidated_report.txt  ALL executions of the session: worker counts, full catalog vs single streams,",
+              "                             stream ranking, failures, rate limiting, iterations",
+              "    consolidated_report.csv  one row per execution and worker count (every execution in one table)",
               "    worker_comparison.csv    one row per tap and worker count (all taps in one table)",
               "    execution_summary.json   everything in machine-readable form",
               "    config_used.json         the settings used for this run",
-              "    <tap name>/              one folder per tap, containing:",
+              "    <tap name>[__<mode>__<scope>[__iter<k>]]/   one folder per execution, containing:",
               "        parallelism_report.txt / .csv   summary of that tap: suggestion, comparison tables, insights",
               "        workers_<N>/                    one folder per worker count: report.txt, streams.csv, errors.csv,",
               "                                        logs/run.log and logs/worker_<k>.log (one log per worker)",
@@ -810,7 +861,7 @@ def write_overview_txt(path: str, sections: Sequence[TapSection], meta: Dict[str
               "        stream_level_results.csv        one row per stream and worker count",
               "        errors.csv                      every HTTP error, throttle event and failed stream",
               "        artifacts/                      merged Singer output, per-stream stderr, HTTP events",
-              "  Raw run logs: logs/<tap name>/%s/" % meta.get("run_id"), "",
+              "  Raw run logs: logs/<tap name>/%s/[<mode>__<scope>[__iter<k>]/]" % meta.get("run_id"), "",
               "Timings come from one run per worker count and vary with API load.", "=" * width, ""]
     with open(path, "w", encoding="utf-8", newline="\n") as handle:
         handle.write("\n".join(lines))

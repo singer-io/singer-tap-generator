@@ -1,35 +1,48 @@
 {
-  "_comment": "Central benchmark configuration. Command-line arguments override these values (see README, section 5). Keys starting with '_' are ignored.",
-  "workers": [1, 2, 4, 6, 8, 10],
-  "enabled_taps": [
-    "tap-jira",
-    "tap-oracle-fusion",
-    "tap-sap-success-factor",
-    "tap-activecampaign",
-    "tap-chargify"
-  ],
-  "timeout_seconds": 1800,
-  "stream_timeout_seconds": 1800,
-  "continue_on_stream_failure": true,
-  "stop_on_unstable_run": false,
-  "merge_output": true,
-  "keep_unit_outputs": false,
-  "native_baseline": false,
-  "log_level": "INFO",
-  "check_environment": true,
-  "baseline_fail_fast": 3,
-  "schedule_order": "longest_first",
-  "default_record_limit": null,
-  "tap_record_limits": {
-    "tap-oracle-fusion": 200
+  "_comment": "Default benchmark configuration (used when --config is not given). Two sections: tap_specific (differs between taps) on top, common (same for every tap) below. Command-line options override this file. Every field is explained in configs/config_guide.txt.",
+
+  "tap_specific": {
+    "_comment": "SECTION A - settings that differ from tap to tap.",
+    "enabled_taps": [
+      "tap-jira",
+      "tap-oracle-fusion",
+      "tap-sap-success-factor",
+      "tap-activecampaign",
+      "tap-chargify"
+    ],
+    "streams": [],
+    "tap_streams": {},
+    "tap_record_limits": {
+      "tap-oracle-fusion": 200
+    },
+    "stream_record_limits": {},
+    "tap_max_streams": {
+      "tap-oracle-fusion": 8
+    }
   },
-  "stream_record_limits": {
-  },
-  "max_streams": null,
-  "tap_max_streams": {
-    "tap-oracle-fusion": 8
-  },
-  "max_429_ratio": 0.10,
-  "record_tolerance_pct": 2.0,
-  "recommendation_min_speedup": 1.2
+
+  "common": {
+    "_comment": "SECTION B - settings that stay the same for every tap.",
+    "execution_mode": "full_catalog",
+    "iterations": 1,
+    "workers": [1, 2, 4, 6, 8, 10],
+    "results_dir": "results",
+    "logs_dir": "logs",
+    "log_level": "INFO",
+    "timeout_seconds": 1800,
+    "stream_timeout_seconds": 1800,
+    "continue_on_stream_failure": true,
+    "stop_on_unstable_run": false,
+    "merge_output": true,
+    "keep_unit_outputs": false,
+    "native_baseline": false,
+    "check_environment": true,
+    "baseline_fail_fast": 3,
+    "schedule_order": "longest_first",
+    "default_record_limit": null,
+    "max_streams": null,
+    "max_429_ratio": 0.10,
+    "record_tolerance_pct": 2.0,
+    "recommendation_min_speedup": 1.2
+  }
 }

@@ -5,23 +5,25 @@
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import sys
 import traceback
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from adapters import get_adapter
-from catalog_utils import (StreamPlan, WorkUnit, plan_units, run_discovery_into, write_unit_catalogs,
-                           write_working_catalog)
+from catalog_utils import (StreamPlan, WorkUnit, apply_explicit_selection, plan_units, run_discovery_into, stream_id,
+                           write_unit_catalogs, write_working_catalog)
 from config import (BenchmarkConfig, ConfigError, FRAMEWORK_DIR, RecordLimitPolicy, StreamSamplePolicy,
                     build_arg_parser, load_config, new_run_id, unique_path, utc_iso)
-from decision import (BASIS_ENVIRONMENT, Decision, evaluate_tap, not_evaluated_decision)
+from decision import (BASIS_ENVIRONMENT, Decision, evaluate_tap, not_evaluated_decision, single_unit_decision)
 from error_analyzer import Scrubber
 from executor import StreamScheduler, UnitExecutor, close_logger, make_run_logger
 from metrics import (COMPLETED, COMPLETED_WITH_LIMIT, FAILED, PARTIAL, RunResult, SKIPPED, TIMED_OUT,
                      build_stream_results, compare_records, compare_to_baseline, run_metrics, stream_outcomes)
 from output_merger import merge_unit_outputs
+from consolidated_report import console_summary, write_consolidated_reports
 from management_report import (COLUMNS_DOC, copy_run_logs, copy_run_outputs, final_summary, write_columns_doc,
                                write_management_csv)
 from probe import probe_environment
@@ -30,6 +32,7 @@ from report_generator import (DECISION_SCOPE, TapSection, skipped_row, write_com
                               write_summary_json, write_tap_txt)
 from results_store import (COMPARISON_CSV, REPORT_CSV, RUN_MARKER, TAP_FULL_CSV, create_run_dir, tap_results_dir,
                            write_latest)
+from scopes import ExecutionScope, build_scopes
 from worker_reports import write_worker_count_reports
 from tap_registry import (STATUS_READY, STATUS_ENV_ERROR, STATUS_INVALID_CONFIG, TapSpec, collect_secrets,
                           describe_environment, load_json_file, load_registry, parse_sync_command, preflight,
@@ -149,12 +152,12 @@ def build_row(spec: TapSpec, run: RunResult, baseline_metrics: Optional[Dict[str
 
 def execute_run(spec: TapSpec, config: BenchmarkConfig, plan: StreamPlan, units: List[WorkUnit], worker_count: int,
                 mode: str, tap_dir: str, sync_cmd, scrubber: Scrubber, working_config: Optional[str],
-                run_id: str, python: str, limit_text: str) -> RunResult:
+                run_id: str, python: str, limit_text: str, scope_logs: str = "") -> RunResult:
     label = "native" if mode == "native_sequential" else "workers_%d" % worker_count
     run_dir = os.path.join(tap_dir, label)
     os.makedirs(run_dir, exist_ok=True)
-    log_path = os.path.join(config.logs_dir, spec.name, run_id, "%s.log" % label)
-    logger = make_run_logger("bench.%s.%s.%s" % (spec.name, run_id, label), log_path, level=config.log_level)
+    log_path = os.path.join(config.logs_dir, spec.name, run_id, scope_logs, "%s.log" % label)
+    logger = make_run_logger("bench.%s.%s.%s.%s" % (spec.name, run_id, scope_logs, label), log_path, level=config.log_level)
     run = RunResult(tap_name=spec.name, worker_count=worker_count, mode=mode, log_path=log_path,
                     selected_streams=[s for u in units for s in u.selected],
                     excluded_streams=plan.excluded_streams, filtered_streams=plan.filtered_streams,
@@ -248,21 +251,31 @@ def apply_decision(section: TapSection, decision: Decision, baseline_workers: in
                     ("; ".join(verdict.warnings) or "all checks passed")
 
 
-def benchmark_tap(spec: TapSpec, config: BenchmarkConfig, policy: RecordLimitPolicy, run_id: str, run_dir: str,
-                  max_units: Optional[int], sample_source: str = "all-streams") -> TapSection:
-    section = TapSection(tap_name=spec.name, rate_limit_info=spec.rate_limit_info)
+def _fill_skipped(section: TapSection, spec: TapSpec, run_id: str, status: str, reasons: List[str],
+                  basis: str = "NOT_EVALUATED_SKIPPED") -> TapSection:
+    section.status = status
+    section.skip_reasons = reasons
+    section.rows, section.errors, section.stream_results, section.stream_outcomes = [], [], [], {}
+    section.rows.append(skipped_row(spec.name, status, reasons, run_id, spec.rate_limit_info))
+    section.decision = not_evaluated_decision(spec.name, reasons, basis, list(spec.isolation_findings))
+    for row in section.rows:
+        row["decision_basis"] = basis
+        row["recommended_worker_count"] = 0
+    section.stamp_rows()
+    _console("[%s] %s: %s" % (section.label, status, "; ".join(reasons)))
+    return section
 
-    def skip(status: str, reasons: List[str], basis: str = "NOT_EVALUATED_SKIPPED") -> TapSection:
-        section.status = status
-        section.skip_reasons = reasons
-        section.rows, section.errors, section.stream_results, section.stream_outcomes = [], [], [], {}
-        section.rows.append(skipped_row(spec.name, status, reasons, run_id, spec.rate_limit_info))
-        section.decision = not_evaluated_decision(spec.name, reasons, basis, list(spec.isolation_findings))
-        for row in section.rows:
-            row["decision_basis"] = basis
-            row["recommended_worker_count"] = 0
-        _console("[%s] %s: %s" % (spec.name, status, "; ".join(reasons)))
-        return section
+
+def prepare_tap(spec: TapSpec, config: BenchmarkConfig, policy: RecordLimitPolicy, run_id: str, run_dir: str,
+                max_units: Optional[int], explicit_streams: Optional[List[str]] = None
+                ) -> Tuple[Optional[List[TapSection]], Optional[Dict[str, Any]]]:
+    """Everything that is done once per tap: checks, readiness probe, catalog, explicit stream selection, planning.
+
+    Returns ``(sections, None)`` when the tap cannot be benchmarked (one skipped section that says why), otherwise
+    ``(None, prepared)`` with the catalog and the plans the executions are built from."""
+    def skip(status: str, reasons: List[str], basis: str = "NOT_EVALUATED_SKIPPED") -> Tuple[List[TapSection], None]:
+        return [_fill_skipped(TapSection(tap_name=spec.name, rate_limit_info=spec.rate_limit_info), spec, run_id, status,
+                              reasons, basis)], None
 
     pre = preflight(spec)
     if pre.status != STATUS_READY:
@@ -283,25 +296,98 @@ def benchmark_tap(spec: TapSpec, config: BenchmarkConfig, policy: RecordLimitPol
             return skip(STATUS_ENV_ERROR, reasons, BASIS_ENVIRONMENT)
         _console("[%s] environment OK (python %s, requests %s)" % (spec.name, probe.python, probe.requests_version))
 
-    tap_dir = os.path.join(tap_results_dir(run_dir, spec.name), "artifacts")
-    os.makedirs(tap_dir, exist_ok=True)
+    default_layout = config.execution_mode == "full_catalog" and not explicit_streams and config.iterations == 1
+    discovery_dir = os.path.join(tap_results_dir(run_dir, spec.name), "artifacts") if default_layout \
+        else os.path.join(run_dir, "_shared", spec.name)
     try:
-        catalog_source = run_discovery_into(spec, tap_dir, config.timeout_seconds) if pre.needs_discovery \
-            else spec.abs_catalog
+        if pre.needs_discovery:
+            os.makedirs(discovery_dir, exist_ok=True)
+            catalog_source = run_discovery_into(spec, discovery_dir, config.timeout_seconds)
+        else:
+            catalog_source = spec.abs_catalog
         catalog = load_json_file(catalog_source)
     except Exception as exc:  # pylint: disable=broad-except
         return skip(STATUS_INVALID_CONFIG, ["catalog could not be prepared: %s" % exc])
 
-    plan = plan_units(catalog, spec, max_units, policy.limit_for(spec.name))
+    parents_added: List[str] = []
+    if explicit_streams:
+        unknown, parents_added = apply_explicit_selection(catalog, spec, explicit_streams)
+        if unknown:
+            available = sorted(stream_id(s) for s in catalog.get("streams", []))
+            return skip(STATUS_INVALID_CONFIG, [
+                "stream(s) not found in the catalog: %s" % ", ".join(unknown),
+                "streams of the catalog: %s" % ", ".join(available)])
+
+    limit_for = policy.limit_for(spec.name)
+    full_plan = plan_units(catalog, spec, max_units, limit_for)
+    # One stream per process, so that every stream can be benchmarked alone whatever streams_per_task says.
+    stream_plan = full_plan if spec.streams_per_task == 1 else plan_units(
+        catalog, dataclasses.replace(spec, streams_per_task=1), max_units, limit_for)
+    if not full_plan.units:
+        return skip("SKIPPED", ["the catalog has no selected streams to benchmark" if not explicit_streams
+                                else "none of the listed streams could be scheduled (stream_include/stream_exclude?)"])
+    return None, {"catalog": catalog, "catalog_source": catalog_source, "full_plan": full_plan,
+                  "stream_plan": stream_plan, "parents_added": parents_added}
+
+
+def benchmark_tap(spec: TapSpec, config: BenchmarkConfig, policy: RecordLimitPolicy, run_id: str, run_dir: str,
+                  max_units: Optional[int], sample_source: str = "all-streams",
+                  explicit_streams: Optional[List[str]] = None) -> List[TapSection]:
+    """Benchmark one tap: one section per execution (scope x iteration). Failures never stop the other executions."""
+    skipped, prepared = prepare_tap(spec, config, policy, run_id, run_dir, max_units, explicit_streams)
+    if prepared is None:
+        return skipped or []
+    plans = build_scopes(config.execution_mode, prepared["full_plan"], prepared["stream_plan"], bool(explicit_streams),
+                         config.iterations)
+    _console("[%s] mode=%s iterations=%d executions=%d x %d worker count(s)%s" % (
+        spec.name, config.execution_mode, config.iterations, len(plans), len(config.workers),
+        " streams=%s" % ",".join(explicit_streams) if explicit_streams else ""))
+    sections: List[TapSection] = []
+    for scope, plan in plans:
+        section = _benchmark_scope(spec, config, policy, run_id, run_dir, prepared, plan, scope, max_units, sample_source,
+                                   explicit_streams or [])
+        sections.append(section)
+        if section.status == STATUS_ENV_ERROR:
+            _console("[%s] environment failure: the remaining executions of this tap are not started" % spec.name)
+            break
+    return sections
+
+
+def _benchmark_scope(spec: TapSpec, config: BenchmarkConfig, policy: RecordLimitPolicy, run_id: str, run_dir: str,
+                     prepared: Dict[str, Any], plan: StreamPlan, scope: ExecutionScope, max_units: Optional[int],
+                     sample_source: str, explicit_streams: List[str]) -> TapSection:
+    """One execution: the worker-count sweep over the streams of ``plan``, in its own folder, with its own reports."""
+    catalog, catalog_source = prepared["catalog"], prepared["catalog_source"]
+    section = TapSection(tap_name=spec.name, rate_limit_info=spec.rate_limit_info, scope=scope,
+                         custom_streams=list(explicit_streams))
+
+    def skip(status: str, reasons: List[str], basis: str = "NOT_EVALUATED_SKIPPED") -> TapSection:
+        return _fill_skipped(section, spec, run_id, status, reasons, basis)
+
+    tap_dir = os.path.join(tap_results_dir(run_dir, section.rel_folder), "artifacts")
+    os.makedirs(tap_dir, exist_ok=True)
+    scope_logs = scope.log_suffix(spec.name)
     section.selected_streams = len(plan.selected_streams)
     section.excluded_streams = len(plan.excluded_streams)
     section.excluded_names = plan.excluded_streams
-    if not plan.units:
-        return skip("SKIPPED", ["existing catalog has no selected streams to benchmark"])
+    if explicit_streams:
+        section.notes.append("EXPLICIT STREAM LIST: only %s %s benchmarked (config streams / tap_streams / --streams)%s." % (
+            ", ".join(explicit_streams), "is" if len(explicit_streams) == 1 else "are",
+            "; parent stream(s) added because the tap needs them: " + ", ".join(prepared["parents_added"])
+            if prepared["parents_added"] else ""))
+    if scope.mode == "stream_by_stream":
+        section.notes.append(
+            "STREAM-BY-STREAM execution: only '%s' (%s) is extracted in this execution - a stream together with the child "
+            "streams the tap emits through it is ONE work unit, so no worker count above 1 can run it faster "
+            "(effective_workers = 1). Use this mode to measure the cost, throttling and errors of each stream on its own; "
+            "use the full-catalog mode to measure the benefit of parallelism." % (scope.name, ", ".join(plan.selected_streams)))
+        if max_units is not None:
+            section.notes.append("SAMPLED session: only the first %s streams of the catalog were benchmarked one by one "
+                                 "(max_streams / tap_max_streams / --max-streams)." % max_units)
     limit_text = policy.describe(spec.name, plan.scheduled_selected)
     section.record_limit_text = limit_text
     _console("[%s] catalog=%s streams=%d selected=%d excluded=%d work_units=%d record_limit=%s" % (
-        spec.name, os.path.basename(catalog_source), plan.total_catalog_streams, len(plan.selected_streams),
+        section.label, os.path.basename(catalog_source), plan.total_catalog_streams, len(plan.selected_streams),
         len(plan.excluded_streams), len(plan.units), limit_text))
 
     write_working_catalog(catalog, os.path.join(tap_dir, "_catalog.json"))
@@ -315,7 +401,6 @@ def benchmark_tap(spec: TapSpec, config: BenchmarkConfig, policy: RecordLimitPol
         write_unit_catalogs(catalog, [native_unit], os.path.join(tap_dir, "_native_catalog"))
     elif config.native_baseline:
         section.notes.append("native baseline skipped: record limits make a whole-tap run incomparable")
-    del catalog
 
     scrubber = Scrubber(collect_secrets(spec))
     sync_cmd = parse_sync_command(spec.abs_sync_command)
@@ -347,7 +432,7 @@ def benchmark_tap(spec: TapSpec, config: BenchmarkConfig, policy: RecordLimitPol
     try:
         if native_unit is not None:
             native = execute_run(spec, config, plan, [native_unit], 1, "native_sequential", tap_dir, sync_cmd, scrubber,
-                                 working_config, run_id, python, limit_text)
+                                 working_config, run_id, python, limit_text, scope_logs)
             if native.environment_failure:
                 raise _EnvironmentAbort(native.environment_failure)
             section.rows.append(build_row(spec, native, None, None, run_id, plan, config))
@@ -361,7 +446,7 @@ def benchmark_tap(spec: TapSpec, config: BenchmarkConfig, policy: RecordLimitPol
                 durations = {u.unit_id: (u.duration or 0.0) for u in baseline_run.units}
                 units_for_run = sorted(plan.units, key=lambda u, d=durations: -d.get(u.unit_id, 0.0))
             run = execute_run(spec, config, plan, units_for_run, workers, "stream_pool", tap_dir, sync_cmd, scrubber,
-                              working_config, run_id, python, limit_text)
+                              working_config, run_id, python, limit_text, scope_logs)
             if run.environment_failure:
                 raise _EnvironmentAbort(run.environment_failure)
             if workers > 1 and units_for_run is not plan.units:
@@ -377,7 +462,7 @@ def benchmark_tap(spec: TapSpec, config: BenchmarkConfig, policy: RecordLimitPol
             if workers == 1:
                 baseline_run, baseline_metrics = run, metrics_by_workers[1]
             _console("[%s] workers=%d status=%s duration=%ss speedup=%s success=%s/%s limited=%s 429=%s max_concurrency=%s" % (
-                spec.name, workers, row["benchmark_status"], row["execution_duration_seconds"], row["speedup"],
+                section.label, workers, row["benchmark_status"], row["execution_duration_seconds"], row["speedup"],
                 row["successful_streams"], row["attempted_streams"], row["limited_streams"], row["http_429_count"],
                 row["max_observed_concurrency"]))
             unstable = (row["failed_streams"] or 0) > ((baseline_metrics or {}).get("failed_streams") or 0) \
@@ -389,7 +474,7 @@ def benchmark_tap(spec: TapSpec, config: BenchmarkConfig, policy: RecordLimitPol
                 section.notes.append("higher worker counts were NOT run: the sequential baseline did not extract any "
                                      "stream, so there is nothing to compare against (fix the cause shown in the "
                                      "errors and re-run)")
-                _console("[%s] baseline extracted nothing - skipping the parallel runs" % spec.name)
+                _console("[%s] baseline extracted nothing - skipping the parallel runs" % section.label)
                 break
     except _EnvironmentAbort as abort:
         return skip(STATUS_ENV_ERROR, [
@@ -401,16 +486,18 @@ def benchmark_tap(spec: TapSpec, config: BenchmarkConfig, policy: RecordLimitPol
         if working_config and os.path.isfile(working_config):
             os.remove(working_config)
 
-    decision = evaluate_tap(spec.name, runs, metrics_by_workers, speedups, config, technical_findings(spec, plan))
+    decision = (single_unit_decision if scope.mode == "stream_by_stream" else evaluate_tap)(
+        spec.name, runs, metrics_by_workers, speedups, config, technical_findings(spec, plan))
     section.decision = decision
     apply_decision(section, decision)
-    _console("[%s] DECISION can_parallel=%s recommended_workers=%s" % (spec.name, decision.can_parallel,
+    section.stamp_rows()
+    _console("[%s] DECISION can_parallel=%s recommended_workers=%s" % (section.label, decision.can_parallel,
                                                                        decision.recommended_workers))
     return section
 
 
 def print_plan(spec: TapSpec, policy: RecordLimitPolicy, max_units: Optional[int], sample_source: str,
-               config: BenchmarkConfig) -> None:
+               config: BenchmarkConfig, explicit_streams: Optional[List[str]] = None) -> None:
     pre = preflight(spec)
     print("%s: %s" % (spec.name, pre.status))
     for reason in pre.reasons:
@@ -425,17 +512,39 @@ def print_plan(spec: TapSpec, policy: RecordLimitPolicy, max_units: Optional[int
         print("    note: worker counts above the number of discovered streams add no extra concurrency "
               "(the benchmark report states this per run)")
         return
-    plan = plan_units(load_json_file(spec.abs_catalog), spec, max_units, policy.limit_for(spec.name))
+    catalog = load_json_file(spec.abs_catalog)
+    if explicit_streams:
+        unknown, parents = apply_explicit_selection(catalog, spec, explicit_streams)
+        if unknown:
+            print("    ERROR: stream(s) not found in the catalog: %s (streams of the catalog: %s)" % (
+                ", ".join(unknown), ", ".join(sorted(stream_id(s) for s in catalog.get("streams", [])))))
+            return
+        print("    explicit stream list: %s%s" % (", ".join(explicit_streams),
+                                                  " (+ parent stream(s) %s)" % ", ".join(parents) if parents else ""))
+    plan = plan_units(catalog, spec, max_units, policy.limit_for(spec.name))
     print("    catalog streams=%d selected=%d excluded=%d benchmarked=%d work_units=%d record_limit=%s" % (
         plan.total_catalog_streams, len(plan.selected_streams), len(plan.excluded_streams),
         len(plan.scheduled_selected), len(plan.units), policy.describe(spec.name, plan.scheduled_selected)))
     if plan.filtered_streams:
         print("    SAMPLED (%s): %d selected stream(s) are not benchmarked" % (sample_source, len(plan.filtered_streams)))
     print("    python=%s" % spec.python_executable())
-    print("    planned runs: %d worker count(s) %s x %d work unit(s) = %d tap process(es)" % (
-        len(config.workers), config.workers, len(plan.units), len(config.workers) * len(plan.units)))
+    stream_plan = plan if spec.streams_per_task == 1 else plan_units(
+        catalog, dataclasses.replace(spec, streams_per_task=1), max_units, policy.limit_for(spec.name))
+    scopes = build_scopes(config.execution_mode, plan, stream_plan, bool(explicit_streams), config.iterations)
+    runs = sum(len(config.workers) * len(p.units) for _scope, p in scopes)
+    print("    execution mode=%s iterations=%d -> %d execution(s), each with its own folder:" % (
+        config.execution_mode, config.iterations, len(scopes)))
+    for scope, _plan in scopes[:12]:
+        print("      results/<run>/%s/" % scope.folder(spec.name))
+    if len(scopes) > 12:
+        print("      ... %d more" % (len(scopes) - 12))
+    print("    planned runs: %d worker count(s) %s x %d execution(s) = %d tap process(es) in total" % (
+        len(config.workers), config.workers, len(scopes), runs))
+    if config.execution_mode != "full_catalog":
+        print("    NOTE: in stream_by_stream mode every execution has ONE work unit, so worker counts above 1 cannot add "
+              "concurrency; the mode measures each stream on its own")
     too_many = [w for w in config.workers if w > len(plan.units)]
-    if too_many:
+    if too_many and config.execution_mode != "stream_by_stream":
         print("    WARNING: worker count(s) %s exceed the %d work units - at most %d streams can run at once, "
               "so those counts add no extra concurrency" % (too_many, len(plan.units), len(plan.units)))
     for unit in plan.units[:25]:
@@ -482,10 +591,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         extras = [n for n in registry if n not in ordered]
     ordered += extras
 
+    resolver = _lenient_resolver(registry)
     if args.dry_run:
         for name in ordered:
             limit, source = sampler.resolve(name)
-            print_plan(registry[name], policy, limit, source, config)
+            print_plan(registry[name], policy, limit, source, config, config.streams_for(name, resolver))
         return 0
 
     run_id = args.run_id or new_run_id(config.results_dir)
@@ -514,7 +624,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 continue
             try:
                 limit, source = sampler.resolve(name)
-                sections.append(benchmark_tap(spec, config, policy, run_id, run_dir, limit, source))
+                sections.extend(benchmark_tap(spec, config, policy, run_id, run_dir, limit, source,
+                                              config.streams_for(name, resolver)))
             except Exception as exc:  # pylint: disable=broad-except
                 reasons = ["framework error while benchmarking: %s: %s" % (type(exc).__name__, exc)]
                 _console("[%s] ERROR %s\n%s" % (name, reasons[0], traceback.format_exc()))
@@ -529,10 +640,14 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     finished = utc_iso()
     stream_count = error_count = 0
+    shown = [s for s in sections if s.tap_name not in extras]      # the taps that were asked for (not just registered)
     for section in sections:
-        tap_folder = tap_results_dir(run_dir, section.tap_name)
+        section.stamp_rows()
+        tap_folder = tap_results_dir(run_dir, section.rel_folder)
         copied_logs = copy_run_logs(tap_folder, section)
+        section.has_logs = bool(copied_logs)
         copied_outputs = copy_run_outputs(tap_folder, section)
+        section.has_output = bool(copied_outputs)
         write_management_csv(os.path.join(tap_folder, REPORT_CSV), section, has_logs=bool(copied_logs),
                              has_output=bool(copied_outputs))
         write_columns_doc(os.path.join(tap_folder, COLUMNS_DOC))
@@ -540,22 +655,26 @@ def main(argv: Optional[List[str]] = None) -> int:
         stream_count += write_stream_csv(os.path.join(tap_folder, "stream_level_results.csv"), [section])
         error_count += write_error_csv(os.path.join(tap_folder, "errors.csv"), [section])
     meta = {"run_id": run_id, "started": started, "finished": finished, "interrupted": interrupted,
-            "workers": config.workers, "timeout_seconds": config.timeout_seconds,
+            "workers": config.workers, "execution_mode": config.execution_mode, "iterations": config.iterations,
+            "timeout_seconds": config.timeout_seconds,
             "stream_timeout_seconds": config.effective_stream_timeout, "environment": describe_environment(),
             "configuration": config.public_dict(),
             "files": {"overview_csv": REPORT_CSV, "overview_txt": "parallelism_report.txt", "summary_json": RUN_MARKER,
-                      "worker_comparison_csv": COMPARISON_CSV, "per_tap_folder": "<tap name>/",
+                      "consolidated_txt": "consolidated_report.txt", "consolidated_csv": "consolidated_report.csv",
+                      "worker_comparison_csv": COMPARISON_CSV,
+                      "per_tap_folder": "<tap name>[__<mode>__<scope>[__iter<k>]]/",
                       "per_tap_files": ["parallelism_report.txt", REPORT_CSV, COLUMNS_DOC, "logs_<tap>/workers_<N>.log",
                                                               "output_<tap>/workers_<N>_output.jsonl", TAP_FULL_CSV, "workers_<N>/", "stream_level_results.csv", "errors.csv",
                                         "artifacts/"],
                       "logs_dir": _rel(os.path.join(config.logs_dir))},
             "stream_result_rows": stream_count, "error_events": error_count}
     for section in sections:
-        write_tap_txt(os.path.join(run_dir, section.tap_name, "parallelism_report.txt"), section, meta)
-        write_worker_count_reports(os.path.join(run_dir, section.tap_name), section, run_id)
+        write_tap_txt(os.path.join(run_dir, section.rel_folder, "parallelism_report.txt"), section, meta)
+        write_worker_count_reports(os.path.join(run_dir, section.rel_folder), section, run_id)
     write_overview_csv(os.path.join(run_dir, REPORT_CSV), sections)
     write_comparison_csv(os.path.join(run_dir, COMPARISON_CSV), sections)
     write_overview_txt(os.path.join(run_dir, "parallelism_report.txt"), sections, meta)
+    write_consolidated_reports(run_dir, shown, meta)
     with open(os.path.join(run_dir, "config_used.json"), "w", encoding="utf-8") as handle:
         json.dump(meta["configuration"], handle, indent=2)
     write_summary_json(os.path.join(run_dir, RUN_MARKER), meta, sections)
@@ -566,12 +685,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         write_latest(config.results_dir, run_id, "completed")
         _console("results/latest.json -> %s" % run_id)
     _console("Results folder : %s" % run_dir)
-    _console("  overview: %s, parallelism_report.txt; one folder per tap: %s (%d stream rows, %d error events); %s" % (
-        REPORT_CSV, ", ".join(s.tap_name for s in sections), stream_count, error_count, RUN_MARKER))
-    for section in sections:
-        if section.tap_name in extras:
-            continue
-        for line in final_summary(section, tap_results_dir(run_dir, section.tap_name)):
+    _console("  overview: %s, parallelism_report.txt; consolidated_report.txt/.csv; %d execution folder(s): %s "
+             "(%d stream rows, %d error events); %s" % (
+                 REPORT_CSV, len(sections), ", ".join(s.rel_folder for s in sections[:6]) + (", ..." if len(sections) > 6 else ""),
+                 stream_count, error_count, RUN_MARKER))
+    if all(s.scope.is_default for s in shown):
+        for section in shown:
+            for line in final_summary(section, tap_results_dir(run_dir, section.rel_folder)):
+                print(line, flush=True)
+    else:
+        for line in console_summary(shown, run_dir):
             print(line, flush=True)
     return 130 if interrupted else 0
 

@@ -392,6 +392,113 @@ def test_cli_overrides_config_and_results_are_never_overwritten(tmp_path, api):
     assert compare_runs.main(["--results-dir", str(env.results), "2026-01-06_00-00-00", "latest"]) == 0
 
 
+def _folders(run_dir):
+    return {p.name for p in run_dir.iterdir() if p.is_dir()}
+
+
+def test_stream_by_stream_gives_every_stream_its_own_folder_logs_errors_and_reports(tmp_path, api):
+    env = Env(tmp_path, api.url, [_selected("d"), _selected("b"), _selected("a"), _selected("a_child", "a")])
+    run_id = "2026-02-01_00-00-00"
+    assert env.run("--execution-mode", "stream_by_stream", run_id=run_id) == 0
+    run_dir = env.results / run_id
+    expected = {"fake-tap__stream_by_stream__d", "fake-tap__stream_by_stream__b", "fake-tap__stream_by_stream__a"}
+    assert expected <= _folders(run_dir) and "fake-tap" not in _folders(run_dir)
+    streams_seen = {}
+    for folder in expected:
+        for name in ("parallelism_report.txt", "parallelism_report.csv", "parallelism_report_columns.txt", "errors.csv",
+                     "stream_level_results.csv"):
+            assert (run_dir / folder / name).is_file(), (folder, name)
+        for workers in (1, 2):                                       # one log per worker count, per execution
+            assert (run_dir / folder / "logs_fake_tap" / ("workers_%d.log" % workers)).is_file()
+            assert (env.logs / "fake-tap" / run_id / folder.split("__", 1)[1] / ("workers_%d.log" % workers)).is_file()
+        rows = env.rows(run_dir / folder / "parallelism_report.csv")
+        assert [r["worker_count"] for r in rows] == ["1", "2"]
+        assert {r["selection_mode"] for r in rows} == {"stream_by_stream"} and {r["results_folder"] for r in rows} == {folder}
+        assert {r["scope"] for r in rows} == {folder.rsplit("__", 1)[1]} and rows[0]["iteration"] == "1"
+        streams_seen[folder] = {r["stream_name"] for r in env.rows(run_dir / folder / "stream_level_results.csv")}
+        full = env.by_workers(run_dir / folder / FULL)
+        assert full[2]["can_parallel_extraction_be_done"] == "N/A" and full[2]["effective_workers"] == "1"
+        assert "N/A" in (run_dir / folder / "parallelism_report.txt").read_text()
+    assert streams_seen["fake-tap__stream_by_stream__a"] == {"a", "a_child"}     # a child stays with its parent
+    assert streams_seen["fake-tap__stream_by_stream__d"] == {"d"}
+
+    consolidated = env.rows(run_dir / "consolidated_report.csv")
+    assert len(consolidated) == 6 and {r["scope"] for r in consolidated} == {"a", "b", "d"}
+    assert all(r["log_file"].startswith(r["results_folder"] + "/logs_fake_tap/") for r in consolidated)
+    assert {r["scope"] for r in env.rows(run_dir / "consolidated_stream_results.csv")} == {"a", "b", "d"}
+    assert (run_dir / "consolidated_errors.csv").is_file()
+    text = (run_dir / "consolidated_report.txt").read_text()
+    for heading in ("1. SUMMARY", "2. EXECUTIONS", "3. COMPARISON BY WORKER COUNT", "5. INDIVIDUAL STREAM PERFORMANCE",
+                    "6. SUCCESS AND FAILURE", "7. ERRORS AND FAILURES", "8. PARALLELISM IMPACT", "stream by stream"):
+        assert heading in text, heading
+    assert "fake-tap__stream_by_stream__a" in (run_dir / "parallelism_report.txt").read_text()
+
+
+def test_explicit_stream_list_with_full_catalog_and_both_modes(tmp_path, api):
+    env = Env(tmp_path, api.url, [_selected("d"), _selected("b"), _selected("c"), _selected("a"), _selected("a_child", "a")])
+    run_id = "2026-02-02_00-00-00"
+    assert env.run("--streams", "d", "b", "--execution-mode", "both", run_id=run_id) == 0
+    run_dir = env.results / run_id
+    assert _folders(run_dir) >= {"fake-tap__full_catalog__custom", "fake-tap__stream_by_stream__d",
+                                 "fake-tap__stream_by_stream__b"}
+    assert not any(f.endswith(("__stream_by_stream__c", "__stream_by_stream__a")) for f in _folders(run_dir))   # never run
+    custom = run_dir / "fake-tap__full_catalog__custom"
+    assert {r["stream_name"] for r in env.rows(custom / "stream_level_results.csv")} == {"d", "b"}
+    assert "EXPLICIT STREAM LIST" in (custom / "parallelism_report.txt").read_text()
+    assert env.rows(custom / "parallelism_report.csv")[0]["scope"] == "custom"
+    text = (run_dir / "consolidated_report.txt").read_text()
+    assert "4. FULL CATALOG VS INDIVIDUAL STREAMS" in text and "Sequential reference" in text
+    # a listed child needs its parent: the parent is added and reported
+    assert env.run("--streams", "a_child", run_id="2026-02-02_00-00-01") == 0
+    child_dir = env.results / "2026-02-02_00-00-01" / "fake-tap__full_catalog__custom"
+    assert {r["stream_name"] for r in env.rows(child_dir / "stream_level_results.csv")} == {"a", "a_child"}
+    assert "parent stream(s) added" in (child_dir / "parallelism_report.txt").read_text()
+    # the catalog file of the tap is never changed by an explicit selection
+    assert json.loads((env.repo / "tmp/catalogs/catalog.json").read_text())["streams"][0]["metadata"][0]["metadata"]["selected"]
+
+
+def test_unknown_stream_in_the_list_is_reported_and_nothing_runs(tmp_path, api, capsys):
+    env = Env(tmp_path, api.url, [_selected("d"), _selected("b")])
+    assert env.run("--streams", "d", "nope", "--dry-run") == 0
+    assert "stream(s) not found in the catalog: nope" in capsys.readouterr().out
+    assert env.run("--streams", "d", "nope", run_id="2026-02-03_00-00-00") == 0
+    run_dir = env.results / "2026-02-03_00-00-00"
+    assert "not found in the catalog: nope" in (run_dir / "fake-tap" / "parallelism_report.txt").read_text()
+    assert "NOT TESTED" in (run_dir / "consolidated_report.txt").read_text() or "Not run" in (run_dir / "consolidated_report.txt").read_text()
+    assert not (api.requests)                                                         # not a single API call was made
+
+
+def test_iterations_and_separate_runs_never_overwrite_each_other(tmp_path, api):
+    env = Env(tmp_path, api.url, [_selected("d"), _selected("b")])
+    assert env.run("--iterations", "2", run_id="2026-02-04_00-00-00") == 0
+    run_dir = env.results / "2026-02-04_00-00-00"
+    iteration_folders = {"fake-tap__full_catalog__catalog__iter1", "fake-tap__full_catalog__catalog__iter2"}
+    assert iteration_folders <= _folders(run_dir)
+    for folder in iteration_folders:
+        assert env.rows(run_dir / folder / "parallelism_report.csv")[0]["iteration"] == folder[-1]
+        assert (run_dir / folder / "logs_fake_tap" / "workers_1.log").is_file()
+        assert (env.logs / "fake-tap" / "2026-02-04_00-00-00" / ("full_catalog__catalog__iter" + folder[-1]) / "workers_1.log").is_file()
+    assert "9. RUN-TO-RUN VARIATION" in (run_dir / "consolidated_report.txt").read_text()
+    snapshot = _hash_tree(str(run_dir))
+    assert env.run("--iterations", "2", run_id="2026-02-04_00-00-01") == 0           # another session: its own folders
+    assert _hash_tree(str(run_dir)) == snapshot
+    assert env.run("--iterations", "2", run_id="2026-02-04_00-00-00") == 2          # the same run id is refused
+    assert _hash_tree(str(run_dir)) == snapshot
+
+
+def test_config_file_with_tap_specific_and_common_sections_drives_the_run(tmp_path, api):
+    env = Env(tmp_path, api.url, [_selected("d"), _selected("b"), _selected("c")])
+    env.config.write_text(json.dumps({
+        "tap_specific": {"_comment": "A", "tap": "fake", "streams": ["d", "c"]},
+        "common": {"_comment": "B", "execution_mode": "stream_by_stream", "workers": [1, 2], "timeout_seconds": 120}}))
+    assert env.run(run_id="2026-02-05_00-00-00") == 0
+    run_dir = env.results / "2026-02-05_00-00-00"
+    assert _folders(run_dir) >= {"fake-tap__stream_by_stream__d", "fake-tap__stream_by_stream__c"}
+    assert "fake-tap__stream_by_stream__b" not in _folders(run_dir)
+    used = json.loads((run_dir / "config_used.json").read_text())
+    assert used["execution_mode"] == "stream_by_stream" and used["streams"] == ["d", "c"]
+
+
 def test_longest_first_schedule_keeps_results_in_catalog_order(tmp_path, api):
     env = Env(tmp_path, api.url, [_selected("d"), _selected("c"), _selected("b")])
     assert env.run("--workers", "1", "2", "--schedule", "longest-first", run_id="2026-01-07_00-00-00") == 0

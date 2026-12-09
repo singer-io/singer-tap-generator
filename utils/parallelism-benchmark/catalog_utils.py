@@ -9,7 +9,7 @@ import os
 import pathlib
 import subprocess
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from config import FRAMEWORK_DIR, unique_path
 from tap_registry import TapSpec, load_json_file, tokenize_command, RegistryError
@@ -164,6 +164,39 @@ def plan_units(catalog: Dict[str, Any], spec: TapSpec, max_units: Optional[int] 
         total_catalog_streams=len(order), selected_streams=selected, excluded_streams=excluded,
         filtered_streams=filtered, units=units, limited=limited or bool(filtered),
         detached_streams=detached, parents=parents)
+
+
+def apply_explicit_selection(catalog: Dict[str, Any], spec: TapSpec, wanted: Sequence[str]) -> Tuple[List[str], List[str]]:
+    """Make exactly ``wanted`` the selected streams of ``catalog`` (changed in memory only, never written back).
+
+    A listed stream is selected even if the tap's catalog had it unselected; every other stream is unselected.
+    A stream whose parent is in the catalog also selects that parent (the tap needs it to emit the child).
+    Returns ``(unknown_streams, parents_added)``; nothing is changed when a name is unknown."""
+    streams = catalog.get("streams", [])
+    by_id = {stream_id(s): s for s in streams}
+    unknown = [name for name in wanted if name not in by_id]
+    if unknown:
+        return unknown, []
+    chosen: List[str] = list(wanted)
+    added: List[str] = []
+    for name in list(chosen):
+        parent = parent_of(by_id[name], spec.parent_metadata_keys) if name not in spec.independent_streams else None
+        seen: Set[str] = set()
+        while parent and parent in by_id and parent not in seen:
+            seen.add(parent)
+            if parent not in chosen:
+                chosen.append(parent)
+                added.append(parent)
+            parent = parent_of(by_id[parent], spec.parent_metadata_keys)
+    for sid, stream in by_id.items():
+        for entry in stream.get("metadata", []):
+            if entry.get("breadcrumb") == []:
+                entry.setdefault("metadata", {})["selected"] = sid in chosen
+                break
+        else:
+            stream.setdefault("metadata", []).append({"breadcrumb": [], "metadata": {"selected": sid in chosen}})
+        stream.pop("selected", None)
+    return [], added
 
 
 def write_working_catalog(catalog: Dict[str, Any], path: str) -> str:

@@ -26,6 +26,7 @@ BASIS_NO_PARALLEL_RUN = "NOT_EVALUATED_NO_PARALLEL_RUN"
 BASIS_BASELINE_FAILED = "NOT_EVALUATED_BASELINE_FAILED"
 BASIS_ENVIRONMENT = "NOT_EVALUATED_ENVIRONMENT"
 BASIS_TRANSIENT = "EVALUATED_TRANSIENT_FAILURES_ONLY"
+BASIS_SINGLE_UNIT = "NOT_APPLICABLE_SINGLE_WORK_UNIT"
 
 CONCLUSIVE = "CONCLUSIVE"
 INCONCLUSIVE = "INCONCLUSIVE"
@@ -207,6 +208,33 @@ def _verdict(workers: int, run: RunResult, metrics: Dict[str, Any], baseline: Ru
     return WorkerVerdict(workers=workers, safe=safe, technical_ok=technical_ok, rate_limited=rate_limited,
                          speedup=speedup, checks=checks, warnings=warnings,
                          non_concurrency_failures_only=non_concurrency_only)
+
+
+def single_unit_decision(tap_name: str, runs: Dict[int, RunResult], metrics: Dict[int, Dict[str, Any]],
+                         speedups: Dict[int, Optional[float]], config: BenchmarkConfig,
+                         technical_findings: Optional[List[str]] = None) -> Decision:
+    """Decision for an execution that has ONE work unit (every stream-by-stream execution).
+
+    One stream cannot be spread over several workers, so "can it run in parallel?" is not applicable: the verdict is
+    ``N/A`` (never a misleading NO), the recommendation is 1 worker, and the report says why. A failed baseline is still
+    reported the normal way (INCONCLUSIVE)."""
+    base_metrics = metrics.get(1)
+    if runs.get(1) is None or base_metrics is None or base_metrics["successful_streams"] == 0 \
+            or (base_metrics.get("scheduling_units") or 0) >= 2:
+        return evaluate_tap(tap_name, runs, metrics, speedups, config, technical_findings)
+    decision = Decision(tap_name=tap_name, can_parallel="N/A", recommended_workers=1, basis=BASIS_SINGLE_UNIT,
+                        evaluation_status=NOT_EVALUATED, max_workers_successfully_tested=1,
+                        technical_findings=list(technical_findings or []))
+    base_limited = base_metrics.get("rate_limit_encountered") == "YES"
+    limited = [w for w, m in metrics.items() if m.get("rate_limit_encountered") == "YES"]
+    decision.max_workers_without_rate_limit = 0 if base_limited else (1 if not limited else 0)
+    decision.reasons.append(
+        "This execution has a single work unit (one stream with the child streams it emits), so no worker count above 1 can "
+        "run it faster: parallelism cannot be assessed here. Use the full-catalog mode for the parallelism verdict. The "
+        "worker counts were still run, so this execution shows the time, errors and throttling of this stream on its own.")
+    if limited:
+        decision.warnings.append("rate limiting was observed at worker count(s) %s" % ", ".join(map(str, sorted(limited))))
+    return decision
 
 
 def evaluate_tap(tap_name: str, runs: Dict[int, RunResult], metrics: Dict[int, Dict[str, Any]],

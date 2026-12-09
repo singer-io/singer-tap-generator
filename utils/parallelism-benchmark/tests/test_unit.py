@@ -11,10 +11,11 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import error_analyzer as ea  # noqa: E402
-from catalog_utils import plan_units  # noqa: E402
+from catalog_utils import apply_explicit_selection, plan_units  # noqa: E402
+from scopes import ExecutionScope, build_scopes  # noqa: E402
 from config import (BenchmarkConfig, ConfigError, RecordLimitPolicy, StreamSamplePolicy, build_arg_parser,  # noqa: E402
                     load_config, new_run_id)
-from decision import BASIS_NO_PARALLEL_RUN, evaluate_tap  # noqa: E402
+from decision import BASIS_NO_PARALLEL_RUN, evaluate_tap, single_unit_decision  # noqa: E402
 from error_analyzer import ErrorRecord  # noqa: E402
 from metrics import (COMPLETED, COMPLETED_WITH_LIMIT, FAILED, PARTIAL, RunResult, StreamTally,  # noqa: E402
                      UnitResult, build_stream_results, compare_to_baseline, concurrency_stats, run_metrics,
@@ -578,6 +579,95 @@ def test_management_csv_columns_are_unique_documented_and_unavailable_is_empty(t
     doc = open(tmp_path / "c.txt", encoding="utf-8").read()
     assert all("\n" + name + "\n" in doc for name in CSV_COLUMN_NAMES) and "UNAVAILABLE IS NOT ZERO" in doc
     assert log_folder_name("tap-jira") == "logs_jira" and log_folder_name("tap-oracle-fusion") == "logs_oracle_fusion"
+
+
+def test_config_sections_flatten_and_the_flat_layout_still_works(tmp_path):
+    sectioned = {"tap_specific": {"_comment": "A", "tap": "tap-x", "streams": ["a", "b"],
+                                  "tap_streams": {"tap-y": ["c"]}},
+                 "common": {"_comment": "B", "execution_mode": "both", "iterations": 3, "workers": [1, 4]}}
+    config = load_config(_args([], _write_config(tmp_path, sectioned)))
+    assert config.enabled_taps == ["tap-x"] and config.streams == ["a", "b"] and config.tap_streams == {"tap-y": ["c"]}
+    assert (config.execution_mode, config.iterations, config.workers) == ("both", 3, [1, 4])
+    assert config.sources["execution_mode"] == "config-file"
+    flat = load_config(_args([], _write_config(tmp_path, {"workers": [1, 2], "enabled_taps": ["tap-x"]})))
+    assert flat.execution_mode == "full_catalog" and flat.iterations == 1 and flat.streams == []       # defaults
+    with pytest.raises(ConfigError, match="given twice"):
+        load_config(_args([], _write_config(tmp_path, {"workers": [1], "common": {"workers": [2]}})))
+    with pytest.raises(ConfigError, match="execution_mode"):
+        load_config(_args([], _write_config(tmp_path, {"execution_mode": "sideways"})))
+    with pytest.raises(ConfigError, match="iterations"):
+        load_config(_args([], _write_config(tmp_path, {"common": {"iterations": 0}})))
+    with pytest.raises(ConfigError, match="streams"):
+        load_config(_args([], _write_config(tmp_path, {"tap_specific": {"streams": "users"}})))
+    with pytest.raises(ConfigError, match="unknown key"):
+        load_config(_args([], _write_config(tmp_path, {"common": {"worker": [1]}})))
+
+
+def test_explicit_stream_precedence_and_cli_options(tmp_path):
+    path = _write_config(tmp_path, {"streams": ["a"], "tap_streams": {"tap-x": ["b"]}})
+    config = load_config(_args([], path))
+    assert config.streams_for("tap-x") == ["b"] and config.streams_for("tap-other") == ["a"]
+    cli = load_config(_args(["--streams", "c", "d", "--execution-mode", "stream_by_stream", "--iterations", "2"], path))
+    assert cli.streams_for("tap-x") == ["c", "d"] and cli.execution_mode == "stream_by_stream" and cli.iterations == 2
+    assert cli.sources["execution_mode"] == "cli"
+    assert load_config(_args([], _write_config(tmp_path, {}))).streams_for("tap-x") is None
+
+
+def test_relative_results_and_logs_folders_in_the_config_file_are_relative_to_the_framework(tmp_path):
+    from config import FRAMEWORK_DIR  # pylint: disable=import-outside-toplevel
+    config = load_config(_args([], _write_config(tmp_path, {"common": {"results_dir": "res", "logs_dir": "lg"}})))
+    assert config.results_dir == os.path.join(FRAMEWORK_DIR, "res") and config.logs_dir == os.path.join(FRAMEWORK_DIR, "lg")
+
+
+def test_explicit_selection_selects_exactly_the_listed_streams_and_their_parents():
+    catalog = {"streams": [_stream("a"), _stream("a_child", parent="a"), _stream("b"), _stream("c", selected=False)]}
+    assert apply_explicit_selection(catalog, _spec(), ["zzz", "b"]) == (["zzz"], [])          # unknown name: nothing changed
+    assert [s["metadata"][0]["metadata"]["selected"] for s in catalog["streams"]] == [True, True, True, False]
+    unknown, added = apply_explicit_selection(catalog, _spec(), ["a_child", "c"])
+    assert unknown == [] and added == ["a"]
+    flags = {s["tap_stream_id"]: s["metadata"][0]["metadata"]["selected"] for s in catalog["streams"]}
+    assert flags == {"a": True, "a_child": True, "b": False, "c": True}                       # c was unselected: now selected
+    plan = plan_units(catalog, _spec())
+    assert [u.unit_id for u in plan.units] == ["a", "c"] and plan.units[0].selected == ["a", "a_child"]
+
+
+def test_scope_folder_names_say_what_the_folder_contains():
+    default = ExecutionScope()
+    assert default.is_default and default.folder("tap-jira") == "tap-jira" and default.log_suffix("tap-jira") == ""
+    single = ExecutionScope("stream_by_stream", "issues", 2, 3)
+    assert single.folder("tap-jira") == "tap-jira__stream_by_stream__issues__iter2"
+    assert single.log_suffix("tap-jira") == "stream_by_stream__issues__iter2"
+    assert single.label("tap-jira") == "tap-jira [stream_by_stream: issues, run 2/3]"
+    assert ExecutionScope("full_catalog", "custom").folder("tap-jira") == "tap-jira__full_catalog__custom"
+    assert ExecutionScope("full_catalog", "catalog", 1, 2).folder("tap-jira") == "tap-jira__full_catalog__catalog__iter1"
+    assert ExecutionScope("stream_by_stream", "we ird/name").folder("t") == "t__stream_by_stream__we-ird-name"
+
+
+def test_build_scopes_orders_executions_and_isolates_streams():
+    catalog = {"streams": [_stream("a"), _stream("a_child", parent="a"), _stream("b")]}
+    plan = plan_units(catalog, _spec())
+    scopes = build_scopes("both", plan, plan, False, 2)
+    assert [(s.mode, s.name, s.iteration) for s, _p in scopes] == [
+        ("full_catalog", "catalog", 1), ("stream_by_stream", "a", 1), ("stream_by_stream", "b", 1),
+        ("full_catalog", "catalog", 2), ("stream_by_stream", "a", 2), ("stream_by_stream", "b", 2)]
+    alone = scopes[1][1]
+    assert len(alone.units) == 1 and alone.units[0].index == 0 and alone.units[0].selected == ["a", "a_child"]
+    assert alone.selected_streams == ["a", "a_child"]
+    assert len(build_scopes("full_catalog", plan, None, True, 1)) == 1
+    assert build_scopes("stream_by_stream", None, plan, False, 1)[0][0].mode == "stream_by_stream"
+
+
+def test_single_work_unit_gets_a_not_applicable_verdict_not_a_misleading_no():
+    one = RunResult(tap_name="t", worker_count=1, started_ts=0, ended_ts=5, selected_streams=["a"], units=[_unit("a", 0, 5, workers=1)])
+    two = RunResult(tap_name="t", worker_count=2, started_ts=0, ended_ts=4, selected_streams=["a"], units=[_unit("a", 0, 4)])
+    metrics = {1: run_metrics(one), 2: run_metrics(two)}
+    decision = single_unit_decision("t", {1: one, 2: two}, metrics, {1: None, 2: 1.25}, BenchmarkConfig())
+    assert decision.can_parallel == "N/A" and decision.recommended_workers == 1 and decision.evaluation_status == "NOT_EVALUATED"
+    assert "single work unit" in decision.reasons[0]
+    # two work units: the normal analysis applies
+    many = RunResult(tap_name="t", worker_count=1, started_ts=0, ended_ts=5, selected_streams=["a", "b"],
+                     units=[_unit("a", 0, 2, workers=1), _unit("b", 2, 5, workers=1)])
+    assert single_unit_decision("t", {1: many}, {1: run_metrics(many)}, {1: None}, BenchmarkConfig()).can_parallel != "N/A"
 
 
 def test_csv_puts_the_answer_columns_first():
