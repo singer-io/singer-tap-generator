@@ -9,7 +9,7 @@ web APIs, files, and more.
 
 import json
 import os
-from typing import Dict, Any
+from typing import Any, Dict, Optional
 from jinja2 import Environment, FileSystemLoader
 from argparse import ArgumentParser
 
@@ -21,6 +21,13 @@ PROJECT_FILES = {
     ".gitignore": ".gitignore",
     "CHANGELOG.md": "CHANGELOG.md",
     "README.md": "README.md",
+}
+
+MARKDOWN_FILES = {
+    "AGENTS.md": "AGENTS.md",
+    "CLAUDE.md": "CLAUDE.md",
+    ".github/copilot-instructions.md": ".github/copilot-instructions.md",
+    ".github/pull_request_template.md": ".github/pull_request_template.md",
 }
 
 CIRCLECI_FILES = {".circleci/config.yml": "config.yml"}
@@ -91,6 +98,8 @@ class SingerTapGenerator:
             extensions=["jinja2.ext.do"],  # Enable loop extensions
         )
         self.env.filters['camel_case'] = camel_case
+        # "#" starts a heading in Markdown, so it cannot start a comment there.
+        self.markdown_env = self.env.overlay(line_comment_prefix=None)
         # Load and parse configuration
         with open(config_path, "r") as f:
             self.config = json.load(f)
@@ -121,6 +130,7 @@ class SingerTapGenerator:
             self.test_dir,
             os.path.join(self.test_dir, "unittests"),
             os.path.join(self.project_dir, ".circleci"),  # CircleCI configuration
+            os.path.join(self.project_dir, ".github"),  # GitHub configuration
         ]
 
         # Create directories, ignoring if they already exist
@@ -157,6 +167,7 @@ class SingerTapGenerator:
 
         # Generate project metadata files
         self._generate_files(PROJECT_FILES, self.project_dir)
+        self._generate_files(MARKDOWN_FILES, self.project_dir, env=self.markdown_env)
 
         # Generate stream module files
         self._generate_stream_modules(tap_dir)
@@ -167,18 +178,25 @@ class SingerTapGenerator:
         # Generate unit tests
         self._generate_files(UNITTEST_FILES, os.path.join(self.test_dir, "unittests"))
 
-    def _generate_files(self, file_map: Dict[str, str], output_dir: str) -> None:
+    def _generate_files(
+        self,
+        file_map: Dict[str, str],
+        output_dir: str,
+        env: Optional[Environment] = None,
+    ) -> None:
         """
         Generate files from templates based on a mapping.
 
         Args:
             file_map: Dictionary mapping template names to output file names
             output_dir: Directory where files should be generated
+            env: Jinja environment to render with, self.env by default
         """
         for template_file, output_file in file_map.items():
             self._render_template(
                 template_file,
                 os.path.join(output_dir, output_file),
+                env=env,
                 tap_name=self.tap_name,
                 config=self.config,
             )
@@ -226,7 +244,11 @@ class SingerTapGenerator:
             )
 
     def _render_template(
-        self, template_name: str, output_path: str, **kwargs: Any
+        self,
+        template_name: str,
+        output_path: str,
+        env: Optional[Environment] = None,
+        **kwargs: Any,
     ) -> None:
         """
         Render a template to a file with the provided context.
@@ -234,9 +256,10 @@ class SingerTapGenerator:
         Args:
             template_name: Name of the template file
             output_path: Path where the rendered file should be written
+            env: Jinja environment to render with, self.env by default
             **kwargs: Template context variables
         """
-        template = self.env.get_template(template_name)
+        template = (env or self.env).get_template(template_name)
         content = template.render(**kwargs)
 
         with open(output_path, "w") as f:

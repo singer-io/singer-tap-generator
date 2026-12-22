@@ -256,7 +256,7 @@ Record:
 
 ## Step 3 — UNIT TESTS  *(only if `unit-tests` in tasks)*
 
-**Goal:** Maximum unit test coverage for the tap with all tests passing.
+**Goal:** Unit tests that catch bugs in the tap's logic, all passing.
 
 Execute all steps from `singer-tap-unittests` with these parameters:
 - `tapNameOrUrl`  → `${input:tapNameOrUrl}`

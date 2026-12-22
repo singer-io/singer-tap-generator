@@ -14,8 +14,15 @@ setup(name="tap-{{ config.tap_name|lower }}",
         {% for dependency in config.third_party_dependencies %}
         "{{dependency}}",
         {% endfor %}
-        "parameterized"
       ],
+      extras_require={
+        "dev": [
+          "coverage",
+          "hypothesis",
+          "parameterized",
+          "pytest",
+        ],
+      },
       entry_points="""
           [console_scripts]
           tap-{{ config.tap_name|lower }}=tap_{{ config.tap_name|lower }}:main
