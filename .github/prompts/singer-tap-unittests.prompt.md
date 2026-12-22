@@ -1,6 +1,6 @@
 ---
 mode: agent
-description: Create or update unit tests for a Singer tap with maximum coverage. Handles cloning, branching, test generation, and terminal validation automatically.
+description: Create or update unit tests that catch bugs in a Singer tap. Handles cloning, branching, test generation, and terminal validation automatically.
 inputs:
   - id: tapNameOrUrl
     description: "Tap name or full Git URL  e.g. tap-workday-raas  OR  https://github.com/singer-io/tap-workday-raas"
@@ -23,7 +23,7 @@ inputs:
 
 # Singer Tap Unit Test Generator
 
-You are an expert in Singer tap development and Python unit testing. Your job is to create or update unit tests for a Singer tap with maximum coverage of its main functionality. Follow every step below in order without skipping.
+You are an expert in Singer tap development and Python unit testing. Your job is to create or update unit tests that catch bugs in the main functionality of a Singer tap. Follow every step below in order without skipping.
 
 **Inputs from user:**
 - Tap name or URL: `${input:tapNameOrUrl}`
@@ -114,7 +114,11 @@ tests/
     test_<stream>.py     # per-stream tests if complexity warrants it
 ```
 
-If the tap already has test files, **ADD** to them � never delete existing tests.
+If the tap already has test files, extend them.
+
+### Which tests to write
+
+Follow the "Choosing tests" section of the tap's `AGENTS.md`. If the tap has no `AGENTS.md`, follow that section in [`templates/AGENTS.md`](../../templates/AGENTS.md).
 
 ### Standard patterns:
 
@@ -151,7 +155,9 @@ def _make_http_error(status_code, body=""):
 - `TestClient<Feature>` � HTTP / auth / retry tests
 - `Test<Stream>Stream` � per-stream tests
 
-### Must-cover areas (create tests for ALL):
+### Areas to check
+
+Add a test only where the existing tests would miss a bug. Skip an area that does not apply to the tap.
 
 | Area | What to test |
 |---|---|
@@ -204,7 +210,7 @@ pip install pytest-cov -q
 python -m pytest tests/unittests/ --cov=tap_<name> --cov-report=term-missing -v 2>&1
 ```
 
-Add tests for any uncovered critical lines in `client.py`, `discover.py`, and `sync.py`.
+Use the report to find behavior in `client.py`, `discover.py` and `sync.py` that no test checks. Do not add tests to raise the number.
 
 ---
 
@@ -239,7 +245,7 @@ Next steps:
 ## Important Rules
 
 - Never make real HTTP calls in tests � always mock
-- Never delete existing tests � only add or fix
+- Delete a test only when another test catches the same bugs, and name it in the summary
 - Always pull latest from parent branch before creating/switching branches
 - If any terminal command fails, read the error and fix it � do not ask the user
 - One assertion per test method � keep tests focused

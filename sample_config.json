@@ -63,7 +63,7 @@
       "replication_keys": ["updated_at"],
       "path": "invoices",
       "data_key": "invoices",
-      "children": ["invoice_payments", "invoice_messages", "invoice_line_items"],
+      "children": ["invoice_payments", "invoice_line_items"],
       "doc_link": "https://help.getharvest.com/api-v2/invoices-api/invoices/invoices/"
     }
   ],

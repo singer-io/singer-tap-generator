@@ -71,17 +71,20 @@ class TestClient(unittest.TestCase):
     @patch("{{tap_name}}.client.Client._Client__make_request")
     def test_client_get(self, mock_make_request):
         mock_make_request.return_value = {"data": "ok"}
-        result = self.client.get("https://api.example.com/resource")
+        result = self.client.make_request("GET", "https://api.example.com/resource")
         assert result == {"data": "ok"}
         mock_make_request.assert_called_once()
+        assert mock_make_request.call_args.args == ("GET", "https://api.example.com/resource")
 
 
     @patch("{{tap_name}}.client.Client._Client__make_request")
     def test_client_post(self, mock_make_request):
         mock_make_request.return_value = {"created": True}
-        result = self.client.post("https://api.example.com/resource", body={"key": "value"})
+        result = self.client.make_request("POST", "https://api.example.com/resource", body={"key": "value"})
         assert result == {"created": True}
         mock_make_request.assert_called_once()
+        assert mock_make_request.call_args.args == ("POST", "https://api.example.com/resource")
+        assert mock_make_request.call_args.kwargs["data"] == {"key": "value"}
 
     @parameterized.expand([
         ["400 error", 400, MockResponse(400), {{config.tap_name}}BadRequestError, "A validation exception has occurred."],
