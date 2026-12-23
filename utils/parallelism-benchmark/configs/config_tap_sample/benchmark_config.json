@@ -1,0 +1,63 @@
+{
+  "_comment": "TEMPLATE for a new tap. Copy this folder to configs/config_tap_<your_tap>/, replace every 'tap-sample' with your tap's registry name and adjust the values. Run: python benchmark.py --config configs/config_tap_<your_tap>/benchmark_config.json --registry configs/config_tap_<your_tap>/tap_registry.json --dry-run. Keys starting with '_' are ignored. Every field is explained in README.md (section 'Configuration reference').",
+
+  "tap_specific": {
+    "_comment": "SECTION A - what differs from tap to tap. Change this section first.",
+
+    "tap": "tap-sample",
+    "_tap": "Registry name of the tap to benchmark (or use \"enabled_taps\": [..] for several taps).",
+
+    "streams": [],
+    "_streams": "Explicit stream ids to benchmark. [] = every stream selected in the tap's catalog.",
+
+    "tap_streams": {},
+    "_tap_streams": "Same per tap, e.g. {\"tap-sample\": [\"customers\", \"orders\"]}. Wins over \"streams\" for that tap.",
+
+    "tap_record_limits": { "tap-sample": 300 },
+    "_tap_record_limits": "Stop every stream of the tap after N records. Use it when the API is slow. Remove it (or use {}) for a full extraction.",
+
+    "stream_record_limits": {},
+    "_stream_record_limits": "Per-stream limit, e.g. {\"tap-sample\": {\"orders\": 1000}}.",
+
+    "tap_max_streams": {},
+    "_tap_max_streams": "Benchmark only the first N work units of the tap, e.g. {\"tap-sample\": 8}. Use it when every stream costs a fixed time."
+  },
+
+  "common": {
+    "_comment": "SECTION B - settings that stay the same for every tap. The defaults are usually fine.",
+
+    "execution_mode": "full_catalog",
+    "_execution_mode": "full_catalog (all selected streams together) | stream_by_stream (every stream alone) | both.",
+
+    "iterations": 1,
+    "_iterations": "Repeat every execution N times (each in its own folder). Use 3 when timings are inconsistent.",
+
+    "workers": [1, 2, 4, 6, 8, 10],
+    "_workers": "Worker counts to test; each is one complete run of the tap. 1 is always added and run first (baseline).",
+
+    "results_dir": "results",
+    "logs_dir": "logs",
+    "log_level": "INFO",
+
+    "timeout_seconds": 1800,
+    "_timeout_seconds": "Time budget of one worker-count run. Keep it above the duration of the 1-worker run.",
+
+    "stream_timeout_seconds": 1800,
+    "_stream_timeout_seconds": "Time limit of one work unit (one tap process).",
+
+    "continue_on_stream_failure": true,
+    "stop_on_unstable_run": false,
+    "merge_output": true,
+    "keep_unit_outputs": false,
+    "native_baseline": false,
+    "check_environment": true,
+    "baseline_fail_fast": 3,
+    "schedule_order": "longest_first",
+    "default_record_limit": null,
+    "max_streams": null,
+
+    "max_429_ratio": 0.10,
+    "record_tolerance_pct": 2.0,
+    "recommendation_min_speedup": 1.2
+  }
+}

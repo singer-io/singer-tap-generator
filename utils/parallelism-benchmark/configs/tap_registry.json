@@ -1,141 +1,32 @@
 {
-  "_comment": "Centralised tap registry. A relative repo_path is resolved against the workspace root (the folder that contains parallelism-benchmark/); every other path is relative to the tap repository. Existing tap files are only ever READ.",
+  "_comment": "TEMPLATE registry with one example tap. Add your tap as a new entry inside \"taps\" (copy 'tap-sample' and edit it), or keep your own copy of this file and pass --registry. Only \"taps\" is read; keys starting with '_' are ignored. Unknown field names are rejected. Every field is explained in README.md (section 'Configuration reference').",
   "taps": {
-    "tap-jira": {
-      "repo_path": "tap-jira",
+    "tap-sample": {
+      "_comment": "A relative repo_path is resolved from the folder that contains parallelism-benchmark/; every other path is relative to the tap repository.",
+
+      "repo_path": "tap-sample",
+      "aliases": ["sample"],
       "enabled": true,
       "adapter": "process_isolation",
+
       "config_path": "tmp/configs/config.json",
-      "discovery_command_path": "tmp/commands/discovery_run_command.txt",
       "sync_command_path": "tmp/commands/sync_run_command.txt",
+      "discovery_command_path": "tmp/commands/discovery_run_command.txt",
       "catalog_path": "tmp/catalogs/catalog.json",
-      "output_path": "tmp/outputs/output.json",
-      "add_selected_script": "tmp/scripts/add_selected.py",
-      "extra_secret_files": ["tmp/configs/config_jira.json"],
-      "required_config_keys": ["start_date"],
       "catalog_strategy": "preserve_existing",
+      "_catalog_strategy": "Use \"discover_if_missing\" when the tap has no catalog yet (then discovery_command_path is required).",
+
+      "required_config_keys": ["api_key", "start_date"],
+
+      "independent_streams": [],
       "streams_per_task": 1,
+      "config_overrides": {},
+
       "rate_limit_info": "UNKNOWN",
       "isolation_findings": [
-        "tap_jira.context.Context is a class-level singleton (config, state, catalog, client): in-process threading would share it, so it was rejected.",
-        "One Client owns a single requests.Session and a request-spacing timer; every worker process builds its own.",
-        "Child streams are written by their parent (projects -> versions, components; issues -> issue_comments, changelogs, issue_transitions; groups -> group_users) and tap_jira.streams.validate_dependencies() requires the parent to be selected, so each family is one work unit.",
-        "HTTP 429 is mapped to JiraRateLimitError (tap_jira/http.py ERROR_CODE_EXCEPTION_MAPPING); connection/5xx errors are retried with backoff (max_tries=6)."
+        "Describe what you learned reading the tap: how sync() loops over streams, what is shared (client, session, state), which streams are children emitted by a parent, what the tap's own rate limiter does."
       ],
-      "notes": "Child streams are emitted by their parent stream, so each parent family is one work unit."
-    },
-    "tap-oracle-fusion": {
-      "repo_path": "tap-oracle-fusion",
-      "enabled": true,
-      "adapter": "process_isolation",
-      "config_path": "tmp/configs/config.json",
-      "discovery_command_path": "tmp/commands/discovery_run_command.txt",
-      "sync_command_path": "tmp/commands/sync_run_command.txt",
-      "catalog_path": "tmp/catalogs/catalog.json",
-      "output_path": "tmp/outputs/output.json",
-      "add_selected_script": "tmp/scripts/add_selected.py",
-      "extra_secret_files": ["tmp/configs/config_jira.json"],
-      "required_config_keys": ["base_url", "username", "password", "start_date"],
-      "catalog_strategy": "preserve_existing",
-      "config_overrides": {"bicc_force_full_sync": true},
-      "streams_per_task": 1,
-      "rate_limit_info": "UNKNOWN",
-      "isolation_findings": [
-        "tap_oracle_fusion.sync.sync() is one loop over catalog.get_selected_streams() sharing a single OracleClient (requests.Session), one BICCExtractClient and one state dict; all records go to one stdout.",
-        "Every selected stream is a BICC datastore extract (path biacm/rest/meta/datastores/...): an ESS job is created, polled (ess_poll_interval_seconds=20) and the extract file is fetched from UCM (ucm_poll_interval_seconds=12) before any row is yielded. Measured: every stream takes ~29-55 s and ~7 requests regardless of how many records it returns, so a record limit cannot shorten the run - the cost is the NUMBER of streams x worker counts (one BICC job each). Use max_streams / tap_max_streams to sample streams.",
-        "BICC jobs are reused on the server between runs; the benchmark therefore sets bicc_force_full_sync=true in a temporary copy of the config so each run performs a full extract."
-      ],
-      "notes": "The existing catalog is the source of truth: its selected/unselected flags are preserved and only streams selected there are benchmarked; excluded streams are reported but never run."
-    },
-    "tap-sap-success-factors": {
-      "repo_path": "tap-sap-success-factors",
-      "aliases": ["tap-sap-success-factor"],
-      "enabled": true,
-      "adapter": "process_isolation",
-      "config_path": "tmp/configs/config.json",
-      "discovery_command_path": "tmp/commands/discovery_run_command.txt",
-      "sync_command_path": "tmp/commands/sync_run_command.txt",
-      "catalog_path": "tmp/catalogs/catalog.json",
-      "output_path": "tmp/outputs/output.json",
-      "add_selected_script": "tmp/scripts/add_selected.py",
-      "extra_secret_files": ["tmp/configs/config_jira.json"],
-      "required_config_keys": ["api_server", "start_date"],
-      "catalog_strategy": "preserve_existing",
-      "streams_per_task": 10,
-      "rate_limit_info": "UNKNOWN",
-      "isolation_findings": [
-        "tap_sap_success_factors.sync.sync() is one loop over catalog.get_selected_streams() sharing a single SAPSuccessFactorsClient (session + OAuth token) and one state dict.",
-        "Child streams (parent-tap-stream-id metadata) are synced through their parent and an unselected parent is synced just to reach a selected child, so each parent family is one work unit.",
-        "OAuth is performed per process (token request per worker process); the 429 handler waits for Retry-After (backoff.runtime, max_tries=5)."
-      ],
-      "notes": "Each stream needs ~2-3s of process start + OAuth, so unlimited stream families are batched 10 per process (streams_per_task=10); a batch runs its streams one after another, so N workers = at most N streams in flight. Streams that have a record limit always get their own process."
-    },
-    "tap-activecampaign": {
-      "repo_path": "tap-activecampaign",
-      "enabled": true,
-      "adapter": "process_isolation",
-      "config_path": "tmp/configs/config.json",
-      "discovery_command_path": "tmp/commands/discovery_run_command.txt",
-      "sync_command_path": "tmp/commands/sync_run_command.txt",
-      "catalog_path": "tmp/catalogs/catalog.json",
-      "output_path": "tmp/outputs/output.json",
-      "add_selected_script": "tmp/scripts/add_selected.py",
-      "extra_secret_files": ["tmp/configs/config_jira.json"],
-      "required_config_keys": ["api_url", "api_token", "start_date"],
-      "catalog_strategy": "preserve_existing",
-      "independent_streams": ["email_activities"],
-      "streams_per_task": 1,
-      "rate_limit_info": "5 requests/second per account (ActiveCampaign API docs, referenced in tap_activecampaign/client.py; the tap throttles itself to 5 req/s per process)",
-      "isolation_findings": [
-        "tap_activecampaign.sync.sync() is one loop over catalog.get_selected_streams() sharing one ActiveCampaign client (requests.Session) and one state dict.",
-        "SUB_STREAMS maps ecommerce_orders -> ecommerce_order_products, which the parent emits, so they form one work unit.",
-        "email_activities is listed as a child of contacts in the catalog but is NOT emitted by it: sync.py runs it separately via EmailActivities.sync_for_all_contacts(), so it is scheduled as an independent unit (registry independent_streams).",
-        "client.request() is wrapped in @utils.ratelimit(5, 1): a per-process limiter of 5 calls/second. Worker processes do not share it, so N workers can send up to 5N requests/second against one account - the main parallelism risk, measured through 429/throttle counters.",
-        "Requests are retried with backoff (max_tries=5, factor=2) for 5xx, 429 and OSError."
-      ],
-      "notes": "60 selected streams; email_activities requests every contact individually."
-    },
-    "tap-chargify": {
-      "repo_path": "tap-chargify",
-      "enabled": true,
-      "adapter": "process_isolation",
-      "config_path": "tmp/configs/config.json",
-      "discovery_command_path": "tmp/commands/discovery_run_command.txt",
-      "sync_command_path": "tmp/commands/sync_run_command.txt",
-      "catalog_path": "tmp/catalogs/catalog.json",
-      "output_path": "tmp/outputs/output.json",
-      "add_selected_script": "tmp/scripts/add_selected.py",
-      "extra_secret_files": ["tmp/configs/config_jira.json"],
-      "required_config_keys": ["api_key", "subdomain", "start_date"],
-      "catalog_strategy": "discover_if_missing",
-      "streams_per_task": 1,
-      "rate_limit_info": "UNKNOWN",
-      "isolation_findings": [
-        "tap_chargify.sync() is one loop over catalog.streams (selected ones only) sharing one Chargify client and one state dict; every stream is independent (no parent/child streams in STREAMS).",
-        "Chargify.get() calls module-level requests.get() for every page, so there is no shared HTTP session: each request already opens its own connection (nothing to share between workers).",
-        "State is a plain dict written with singer.write_state(); with no --state file each process starts from start_date, so bookmarks cannot be cross-written between processes.",
-        "429 and 5xx are retried with backoff.expo (max_tries=5); other 4xx give up immediately (tap_chargify/chargify.py giveup()). There is no client-side limiter, so N workers send N times the request rate.",
-        "This repository has no existing catalog: the framework runs the tap's own discovery command into a new file under results/ and selects all streams (the tap's tmp/ folder is not touched)."
-      ],
-      "notes": "No existing catalog: discovered at benchmark time (catalog_strategy discover_if_missing). Measured unlimited: statements (~1200 records, 134 s) and transactions (~890 records, 91 s) dominate the 505 s sequential run because latency grows with the page count, so a record limit (shipped: 300) shortens this tap a lot."
-    },
-    "tap-salesforce": {
-      "repo_path": "tap-salesforce",
-      "enabled": true,
-      "known_invalid_config": false,
-      "skip_reason": "",
-      "adapter": "process_isolation",
-      "config_path": "tmp/configs/config.json",
-      "discovery_command_path": "tmp/commands/discovery_run_command.txt",
-      "sync_command_path": "tmp/commands/sync_run_command.txt",
-      "catalog_path": "tmp/catalogs/catalog.json",
-      "output_path": "tmp/outputs/output.json",
-      "add_selected_script": "tmp/scripts/add_selected.py",
-      "extra_secret_files": ["tmp/configs/config_jira.json"],
-      "required_config_keys": ["client_id", "client_secret", "refresh_token", "start_date"],
-      "catalog_strategy": "discover_if_missing",
-      "streams_per_task": 1,
-      "rate_limit_info": "UNKNOWN"
+      "notes": "Free text shown in the tap report."
     }
   }
 }

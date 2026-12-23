@@ -2,3 +2,6 @@ results/
 logs/
 __pycache__/
 .pytest_cache/
+
+configs/config_tap_*/
+!configs/config_tap_sample/

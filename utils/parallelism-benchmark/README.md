@@ -5,12 +5,11 @@ and how many workers you can use before rate limits or errors appear.
 
 It only **measures**. It never changes a tap (no tap code, config, catalog, command or output file is written).
 
-> **Configuring a tap or the benchmark? → [`configs/config_guide.txt`](configs/config_guide.txt).** It starts with step-by-step run instructions and then explains
-> every field of `configs/tap_registry.json` and `configs/benchmark_config.json` (meaning, mandatory/optional, accepted values, impact, example).
-> This README explains what the framework does, how to run it and how to read the results, and does not repeat the field reference.
+> **Benchmarking a new tap?** Copy the template [`configs/config_tap_sample/`](configs/config_tap_sample/) and follow [Set up a new tap](#set-up-a-new-tap).
+> Every field of the configuration files is explained in the [Configuration reference](#configuration-reference).
 
-**Contents:** [Quick start](#quick-start) · [Execution modes](#execution-modes-and-stream-selection) · [Set the number of workers](#how-to-set-the-number-of-workers) · [How it works](#how-it-works) · [Main components](#main-components) · [Setup](#setup) · [Configure](#configure) ·
-[Run](#run) · [Read the results](#read-the-results) · [Troubleshooting](#troubleshooting) · [Add a tap](#add-a-new-tap) · [Limitations](#limitations)
+**Contents:** [Quick start](#quick-start) · [Execution modes](#execution-modes-and-stream-selection) · [Set the number of workers](#how-to-set-the-number-of-workers) · [How it works](#how-it-works) · [Main components](#main-components) · [Setup](#setup) · [Configure](#configure) · [Run](#run) ·
+[Read the results](#read-the-results) · [Troubleshooting](#troubleshooting) · [Set up a new tap](#set-up-a-new-tap) · [Configuration reference](#configuration-reference) · [Limitations](#limitations)
 
 ---
 
@@ -30,7 +29,7 @@ python benchmark.py                                        # 3. benchmark every 
 
 `--tap jira` is the short form of `--taps tap-jira` (any registered tap: `--tap chargify`, `--tap oracle-fusion`, …; registry names and aliases work too). The command
 runs every worker count, collects the metrics, writes the logs and the reports, and prints the recommended worker count at the end.
-Separate per-tap settings live in `configs/config_tap_<name>/benchmark_config.json` (`python benchmark.py --config configs/config_tap_jira/benchmark_config.json --tap jira`).
+Per-tap settings live in `configs/config_tap_<name>/benchmark_config.json` (`python benchmark.py --config configs/config_tap_<name>/benchmark_config.json --tap <name>`); the repository ships only the template `configs/config_tap_sample/`.
 
 Then open the **tap folder printed at the end** (`results/<run>/<tap>/`; `results/latest.json` points to the newest run). It contains the
 management deliverables: **`parallelism_report.txt`** (executive summary, comparison table, impact analysis, recommendation),
@@ -99,7 +98,7 @@ Open `configs/benchmark_config.json` (shipped with `[1, 2, 4, 6, 8, 10]`) and ch
 
 Then run it with no options: `python benchmark.py`
 
-> To keep the shipped file unchanged, copy it (for example to `configs/my_test.json`, or use the ready-made `configs/config_tap_<name>/benchmark_config.json`), edit the copy and run
+> To keep the shipped file unchanged, copy it (for example to `configs/my_test.json`, or copy the template `configs/config_tap_sample/benchmark_config.json` to `configs/config_tap_<name>/`), edit the copy and run
 > `python benchmark.py --config configs/my_test.json`.
 
 ### Rules to remember
@@ -170,31 +169,37 @@ so the best possible speedup is roughly 143 ÷ 41 ≈ 3.5×. With 4 workers you 
 | `output_merger.py` | merges the per-stream Singer outputs and checks them |
 | `report_generator.py`, `management_report.py`, `worker_reports.py`, `consolidated_report.py` | the TXT/CSV reports: tap report, management CSV and column dictionary, per-worker-count folders, and the session-wide consolidated report |
 | `results_store.py`, `compare_runs.py` | result folders and `latest.json`; compare two runs |
-| `configs/` | `tap_registry.json`, `benchmark_config.json`, `config_tap_<name>/benchmark_config.json`, `config_guide.txt` (see [`configs/config_guide.txt`](configs/config_guide.txt)) |
+| `configs/` | `tap_registry.json`, `benchmark_config.json`, `config_tap_sample/` (template to copy for a new tap), `config_tap_<name>/` (your own per-tap settings); see [Configuration reference](#configuration-reference) |
 | `tests/` | unit and end-to-end tests with a fake tap and a local fake API (no external services) |
 
 ---
 
 ## Setup
 
-**You need:** Python for the framework (tested on 3.12.9; standard library only, written to avoid newer syntax, but other versions are untested) and, for each tap, its own virtual environment at
-`<tap-repo>/venv` with the tap installed (`pip install -e .`). Windows is tested; Linux/macOS code paths exist but are untested.
+**You need:** Python for the framework (tested on 3.12.9; standard library only, written to avoid newer syntax, but other versions are untested) and, for each tap, its own virtual environment inside the tap's repository with the tap installed. Windows is tested; Linux/macOS code paths exist but are untested.
+Nothing has to be installed for the framework itself. Create the tap's environment once:
+
+```bash
+cd ../tap-sample
+python -m venv venv
+venv\Scripts\python.exe -m pip install -e .      # Linux/macOS: venv/bin/python -m pip install -e .
+```
+
+The framework looks for the tap's interpreter in this order: registry `python_path`, `venv\Scripts\python.exe`, `venv/bin/python`, `.venv\Scripts\python.exe`, `.venv/bin/python`.
+The benchmark calls the **real API**, so the tap's config file must contain working credentials.
 
 **Folder layout** – the framework sits **next to** the tap repositories:
 
 ```text
 workspace/
-├── tap-jira/                  (each has tmp/configs, tmp/commands, tmp/catalogs, venv/)
-├── tap-oracle-fusion/
-├── tap-sap-success-factors/
-├── tap-activecampaign/
+├── tap-jira/                  (each tap repository has tmp/configs, tmp/commands, tmp/catalogs, venv/)
 ├── tap-chargify/
-├── tap-salesforce/            (excluded: its configuration is invalid)
+├── tap-sample/                (your tap: any repository with the same layout)
 └── parallelism-benchmark/     <-- this folder; run every command from here
     ├── benchmark.py           run this
-    ├── configs/config_guide.txt        run steps + reference of every configuration field
     ├── configs/benchmark_config.json   what to run (workers, taps, limits)
-    ├── configs/config_tap_<name>/      ready-made benchmark_config.json per tap (use with --config)
+    ├── configs/config_tap_sample/      TEMPLATE for a new tap (benchmark_config.json + tap_registry.json); the only per-tap folder in the repository
+    ├── configs/config_tap_<name>/      your own per-tap settings, copied from the template (use with --config)
     ├── configs/tap_registry.json       where each tap lives and how it is run
     ├── results/<date_time>/            one folder per run (never overwritten), with one sub-folder per tap
     ├── logs/<tap>/<run>/               raw logs
@@ -207,13 +212,15 @@ Taps are found through `configs/tap_registry.json` (a relative `repo_path` is re
 
 ### What each tap needs (files are only read, never changed)
 
-| File in the tap repo | Purpose |
-|---|---|
-| `tmp/configs/config.json` | the tap's own credentials/settings |
-| `tmp/commands/sync_run_command.txt` | the sync command; the framework reads the program name and the `--config` / `--catalog` flags |
-| `tmp/commands/discovery_run_command.txt` | only used when the tap has no catalog yet |
-| `tmp/catalogs/catalog.json` | the existing catalog; streams with `"selected": true` are benchmarked |
-| `venv/` | the tap's virtual environment |
+| File in the tap repo | Purpose | Required |
+|---|---|---|
+| `tmp/configs/config.json` | the tap's own credentials/settings (must contain every key listed in the registry's `required_config_keys`) | yes |
+| `tmp/commands/sync_run_command.txt` | the sync command. The first non-empty line not starting with `#` is used; a `> file` redirect is ignored; it must contain a config flag (`--config`/`-c`) and a catalog flag (`--catalog`/`--properties`); the first word is the console script installed in the tap's venv. Example: `tap-sample --config ./tmp/configs/config.json --properties ./tmp/catalogs/catalog.json > ./tmp/outputs/output.json` | yes |
+| `tmp/catalogs/catalog.json` | the existing catalog; streams with `"selected": true` are benchmarked | yes, unless the registry says `discover_if_missing` |
+| `tmp/commands/discovery_run_command.txt` | e.g. `tap-sample --config ./tmp/configs/config.json --discover > ./tmp/catalogs/catalog.json`; only used for `discover_if_missing` | only then |
+| `venv/` | the tap's virtual environment | yes |
+
+The tap's state file is never passed: every stream starts from `start_date`.
 
 Notes: **Oracle Fusion** – the existing catalog is the truth (14 of 43 streams selected; the rest are never run). **Chargify** – has no catalog, so it is discovered at run time
 into `results/…/artifacts/` and all streams are selected. `tmp/configs/config_jira.json` is a Jira *ticketing* token, not a tap config – it is never passed to a tap and is only used to scrub secrets from logs.
@@ -222,11 +229,11 @@ into `results/…/artifacts/` and all streams are selected. `tmp/configs/config_
 
 ## Configure
 
-Two JSON files control everything. **Every field is explained in [`configs/config_guide.txt`](configs/config_guide.txt)** (meaning, mandatory/optional, accepted values, impact, example):
+Two JSON files control everything. **Every field is explained in the [Configuration reference](#configuration-reference)** (meaning, mandatory/optional, accepted values, impact, example):
 
 | File | Answers | Typical change |
 |---|---|---|
-| `configs/tap_registry.json` | *Where is each tap and how is it run?* (repo, config/catalog/command paths, catalog strategy, work-unit rules) | add a tap (see [Add a new tap](#add-a-new-tap)) |
+| `configs/tap_registry.json` | *Where is each tap and how is it run?* (repo, config/catalog/command paths, catalog strategy, work-unit rules) | add a tap (see [Set up a new tap](#set-up-a-new-tap)) |
 | `configs/benchmark_config.json` (or your own file via `--config`) | *What to run?* One file, two sections: **`tap_specific`** on top (tap, explicit streams, record limits, stream sampling) and **`common`** below (execution mode, iterations, worker counts, output folders, logging, timeouts, thresholds) | switch tap = edit the top section only; change `workers`, add a record limit |
 
 **Command-line options override the file.** Unknown keys are rejected, so a typo can't silently do nothing. Where each value came from (default / file / CLI) is stored in `execution_summary.json`.
@@ -253,7 +260,7 @@ Example of the shipped `benchmark_config.json` (abridged; the older flat layout 
 ### Record limits – keep slow taps short
 `--record-limit 500` stops every stream after 500 records. A stream stopped this way is `COMPLETED_WITH_LIMIT` – **not a failure** – and the same limits apply to every worker count, so runs stay comparable.
 The tap is stopped in the very write that emits the last allowed record, so **no further API page is requested** (`api_requests_after_limit` should be 0).
-Config fields: `default_record_limit`, `tap_record_limits`, `stream_record_limits`; the order in which they and the CLI flags win is in `config_guide.txt` (section 3.2).
+Config fields: `default_record_limit`, `tap_record_limits`, `stream_record_limits`; the order in which they and the CLI flags win is in the [Configuration reference](#limiting-the-cost-record-limits-and-stream-sampling).
 
 ### Stream sampling – for taps that are expensive *per stream*
 A record limit does not help when each stream costs a fixed time. **Oracle Fusion** is the example: every stream takes ~29 s (a server-side export job) whether it returns 2 or 14,000 records. For such taps benchmark only the first N streams:
@@ -262,7 +269,7 @@ A record limit does not help when each stream costs a fixed time. **Oracle Fusio
 python benchmark.py --tap oracle-fusion --max-streams 6               # first 6 work units, for every worker count
 python benchmark.py --all-streams                                     # ignore the sample settings in the file
 ```
-Config fields: `max_streams`, `tap_max_streams` (precedence in `config_guide.txt`, section 3.2).
+Config fields: `max_streams`, `tap_max_streams` (precedence in the [Configuration reference](#limiting-the-cost-record-limits-and-stream-sampling)).
 Sampled runs are labelled **SAMPLED** in the report. Use at least as many work units as your largest worker count. The dry run prints the planned number of tap processes so you can see the cost first.
 
 ---
@@ -277,7 +284,7 @@ python benchmark.py --tap chargify --workers 1 2 4 8 12      # any list of count
 python benchmark.py --tap activecampaign --workers 1 2 3
 python benchmark.py --tap chargify --record-limit 300
 python benchmark.py --tap oracle-fusion --workers 1 2 --record-limit 100 --max-streams 4
-python benchmark.py --config configs\config_tap_jira\benchmark_config.json --tap jira   # settings file of one tap
+python benchmark.py --config configs\config_tap_<name>\benchmark_config.json --tap <name>   # settings file of one tap
 python benchmark.py --tap jira --execution-mode stream_by_stream                       # every stream on its own
 python benchmark.py --tap jira --execution-mode both --iterations 3                    # full catalog + every stream, 3 times
 python benchmark.py --tap jira --streams projects users issues                         # explicit stream list
@@ -290,7 +297,7 @@ python compare_runs.py RUN_A latest --tap tap-jira           # compare two runs 
 
 Other options: `--execution-mode`, `--streams`, `--iterations`, `--timeout`, `--stream-timeout`, `--stop-on-failure`, `--stop-on-unstable`, `--schedule catalog`, `--native-baseline`,
 `--skip-env-check`, `--results-dir`, `--logs-dir`, `--log-level`, `--run-id`, `--config`, `--registry`. Run `python benchmark.py --help` for all of them
-(full list with the matching config fields: `config_guide.txt`, part 4).
+(full list with the matching config fields: [Command-line options](#command-line-options)).
 
 Exit codes: `0` finished · `2` invalid configuration (nothing is created) · `130` interrupted (partial reports are still written).
 A run folder is never reused or overwritten.
@@ -457,34 +464,270 @@ the 3- and 4-worker runs succeeded. The old logic turned the failed baseline int
 
 ---
 
-## Add a new tap
+## Set up a new tap
 
-Full walk-through with every field: [`configs/config_guide.txt`](configs/config_guide.txt) (part 1 for the steps, part 2 for the registry fields). In short:
+The repository ships **one** template, [`configs/config_tap_sample/`](configs/config_tap_sample/), for a made-up tap called `tap-sample`. It contains:
 
-1. Put the repository next to the others and create its `venv` (`pip install -e .` inside it).
-2. Make sure it has `tmp/configs/config.json`, `tmp/commands/sync_run_command.txt` and (if it exists) a catalog with `"selected": true` streams.
-3. Add an entry to `configs/tap_registry.json` (minimum: `repo_path`, `config_path`, `sync_command_path`, `catalog_path`; the rest is optional):
+| File | What it is |
+|---|---|
+| `configs/config_tap_sample/benchmark_config.json` | *What to run* for one tap: worker counts, record limits, timeouts. Every field has a one-line hint (`_<field>` keys are ignored by the framework). |
+| `configs/config_tap_sample/tap_registry.json` | *Where the tap is and how it is run*: one registry entry showing every commonly used field. |
+
+Per-tap folders for real taps (`configs/config_tap_jira/`, `configs/config_tap_chargify/`, ...) are **local only** and are not pushed (see `.gitignore`).
+Create yours by copying the template. The shipped `configs/tap_registry.json` and `configs/benchmark_config.json` contain only the `tap-sample` example; add your own taps to them or keep your own copies and pass `--registry` / `--config`.
+
+### Step by step
+
+1. **Prepare the tap repository** next to the others: create its `venv` and install the tap (`pip install -e .`), then make sure it has `tmp/configs/config.json` (working credentials),
+   `tmp/commands/sync_run_command.txt`, and a catalog `tmp/catalogs/catalog.json` with `"selected": true` streams (or a `tmp/commands/discovery_run_command.txt` and `catalog_strategy: "discover_if_missing"`). See [What each tap needs](#what-each-tap-needs-files-are-only-read-never-changed).
+2. **Read the tap's code** (not required to run, but it makes the report meaningful): how `sync()` loops over streams, what is shared (client, session, state), which streams are children emitted by a parent, what the tap's own rate limiter does.
+   Write what you find into `isolation_findings`.
+3. **Register the tap** – add an entry to `configs/tap_registry.json` (inside `"taps"`). Copy the `tap-sample` entry from `configs/config_tap_sample/tap_registry.json` and change at least `repo_path` and `required_config_keys`. Minimum entry:
    ```json
    "tap-new": {
      "repo_path": "tap-new",
      "config_path": "tmp/configs/config.json",
      "sync_command_path": "tmp/commands/sync_run_command.txt",
-     "discovery_command_path": "tmp/commands/discovery_run_command.txt",
      "catalog_path": "tmp/catalogs/catalog.json",
-     "catalog_strategy": "preserve_existing",
-     "required_config_keys": ["start_date"],
-     "rate_limit_info": "UNKNOWN",
-     "isolation_findings": ["what you learned from reading the tap's sync loop, client and rate limiter"]
+     "required_config_keys": ["start_date"]
    }
    ```
-   Use `"catalog_strategy": "discover_if_missing"` when there is no catalog (as for Chargify).
-4. Optionally add it to `enabled_taps` / give it a record limit in `benchmark_config.json`, or copy `configs/config_tap_jira/benchmark_config.json` to `configs/config_tap_new/` and edit it.
-5. Check: `python benchmark.py --dry-run --tap new`. Run: `python benchmark.py --tap new --workers 1 2 3 --record-limit 200`.
+   Recommended extras: `discovery_command_path`, `catalog_strategy`, `rate_limit_info`, `isolation_findings`. All fields: [registry reference](#registry-fields-configstap_registryjson).
+   This is the **only** file you must change.
+4. **(Optional) Choose the benchmark settings** – copy `configs/config_tap_sample/benchmark_config.json` to `configs/config_tap_new/benchmark_config.json`, replace `tap-sample` with `tap-new`
+   and set a record limit (`tap_record_limits`) or a stream sample (`tap_max_streams`) if the tap is slow. Alternatively add the tap to `enabled_taps` in `configs/benchmark_config.json`. All fields: [benchmark settings reference](#benchmark-settings-configsbenchmark_configjson).
+5. **Check the setup without running anything:**
+   ```bash
+   python benchmark.py --list-taps
+   python benchmark.py --dry-run --tap new
+   ```
+   Expected: `tap-new: READY`, `environment: OK ...`, the number of work units and the planned number of tap processes. Any problem is printed as `SKIPPED_INVALID_CONFIG` or `SKIPPED_ENVIRONMENT` with the reason - fix it and repeat.
+   (For a tap with `discover_if_missing` and no catalog the dry run only says that discovery will run at benchmark time.)
+6. **Run a cheap test, then the real analysis:**
+   ```bash
+   python benchmark.py --tap new --workers 1 2 --record-limit 100 --max-streams 4     # very cheap smoke test
+   python benchmark.py --config configs/config_tap_new/benchmark_config.json --tap new   # your settings file
+   ```
+7. Open `results/<run_id>/tap-new/parallelism_report.txt` (section 1: the recommended worker count). See [Read the results](#read-the-results).
 
-Read the tap's code first: how it loops over streams, what is shared (client, session, state), whether a parent stream emits child streams, what its own rate limiter does – and write that into `isolation_findings`.
-Per-tap behaviour is declared as data in the registry (`config_overrides`, `independent_streams`, `streams_per_task`, `stream_include` / `stream_exclude`, `python_path`, `extra_env`, …) – no code changes are needed; each field is explained in `config_guide.txt`.
+Per-tap behaviour is declared as data in the registry (`config_overrides`, `independent_streams`, `streams_per_task`, `stream_include` / `stream_exclude`, `python_path`, `extra_env`, ...) - no code changes are needed.
 
-Salesforce stays excluded until its configuration is fixed; then set `enabled: true`, `known_invalid_config: false`, `catalog_strategy: "discover_if_missing"`.
+> **Cost.** The whole tap is extracted once per worker count, so `"workers": [1, 2, 4, 6, 8, 10]` means six full extractions; `stream_by_stream` repeats that for every stream, `both` adds the full catalog, and `iterations: 3` multiplies it all by three.
+> Each worker is a separate Python process (N workers = up to N processes and up to N times the request rate of one process). Use record limits or stream sampling for slow taps, and check the plan with `--dry-run` first.
+
+---
+
+## Configuration reference
+
+Everything below was checked against the code (`config.py`, `tap_registry.py`, `catalog_utils.py`, `scopes.py`, `benchmark.py`, `executor.py`, `decision.py`, `probe.py`, `consolidated_report.py`).
+Legend: **[required]** must be present, **[optional]** has a default. Precedence everywhere: **command line > config file > built-in default.**
+
+### Registry fields (`configs/tap_registry.json`)
+
+```json
+{
+  "_comment": "ignored",
+  "taps": {
+    "<tap name>": { "...fields below...": "" },
+    "<another tap>": {}
+  }
+}
+```
+
+- Only the `taps` object is read. A key starting with `_` inside a tap entry is ignored (use it for comments).
+- An **unknown field name is an error** (`invalid registry entry for <tap>`) and stops the run before anything is executed - this protects against typos.
+- Paths: `repo_path` is relative to the workspace folder (the parent of `parallelism-benchmark/`) unless absolute. **Every other path is relative to the tap's repository** (or absolute).
+- `<tap name>` (the key): any string, by convention `tap-xxx`. It is what you pass to `--taps`, what appears in the reports, and the key in `enabled_taps`, `tap_record_limits`, `stream_record_limits` and `tap_max_streams` of `benchmark_config.json`.
+
+#### Where the tap is and how to run it
+
+| Field | Required | Meaning / controls | Values and impact | Example |
+|---|---|---|---|---|
+| `repo_path` | optional | Folder of the tap repository: working directory of every tap process, base for all other relative paths and for the venv lookup. | Relative (from the workspace folder) or absolute; default = the tap name. A missing folder -> `SKIPPED_INVALID_CONFIG` ("repository not found"). | `"tap-jira"` |
+| `config_path` | **required** | The tap's own config file (credentials, `start_date`, ...). Passed to the tap in place of the `--config` path in the sync command; scanned for secrets to hide in logs; checked against `required_config_keys`. | Path to a JSON object file. Missing / invalid JSON / not an object -> `SKIPPED_INVALID_CONFIG`. | `"tmp/configs/config.json"` |
+| `sync_command_path` | **required** | Text file holding the tap's normal sync command. The framework reads the console-script name and arguments, replaces the catalog path with a trimmed catalog per work unit and the config path with `config_path` (or the working copy), and starts the tap in the tap's venv. The tap's code is not changed. | First non-empty line not starting with `#`; `> file` redirections are dropped; it must contain `--config` (or `-c`) and `--catalog` (or `--properties`). | `"tmp/commands/sync_run_command.txt"` |
+| `catalog_path` | **required** | The tap's existing catalog (discovery output with selected streams). Decides which streams are benchmarked: streams with `"selected": true` (in the stream's root metadata, or a top-level `selected`). Unselected streams are listed as "excluded" and never run. The file is only read; trimmed per-unit copies are written into `results/`. | Path to a catalog JSON file. Missing/unusable with `preserve_existing` -> `SKIPPED_INVALID_CONFIG`; with `discover_if_missing` a fresh discovery runs instead. A catalog with no selected streams -> `SKIPPED` ("no selected streams to benchmark"). | `"tmp/catalogs/catalog.json"` |
+| `discovery_command_path` | optional (required with `discover_if_missing`) | Text file with the tap's discovery command. Used only when a discovery is needed. Its output goes to `results/<run>/<tap>/artifacts/_discovery_output.json`, **not** to the tap's catalog file. | Path to a text file. Missing when needed -> "catalog could not be prepared" -> `SKIPPED_INVALID_CONFIG`. | `"tmp/commands/discovery_run_command.txt"` |
+| `catalog_strategy` | optional | What to do when there is no usable catalog. | `"preserve_existing"` (default): the existing catalog is the truth, its selection is kept; missing/unusable -> `SKIPPED_INVALID_CONFIG`. `"discover_if_missing"`: run the discovery command at benchmark time (one API call) and select **all** streams; an existing usable catalog is still used as is. | `"discover_if_missing"` (Chargify has no catalog) |
+| `add_selected_script` | optional | The tap's own Python helper that marks all streams selected after a discovery. Only used after a discovery: the file must define `add_selected_to_catalog(path)` taking a `pathlib.Path`; if the file is absent, the framework itself sets `"selected": true` on every stream. | Path to a `.py` file. | `"tmp/scripts/add_selected.py"` |
+| `adapter` | optional | How streams are executed concurrently. | `"process_isolation"` (default, the only one that exists): one OS process per work unit running the tap's own console script with a trimmed catalog; nothing is shared between processes. Any other value -> `SKIPPED_INVALID_CONFIG` ("unknown adapter"). | `"process_isolation"` |
+| `entry_point` | optional | `module:function` to call instead of looking up the console script from the sync command. Used for the readiness check, discovery and every work unit. | e.g. `"tap_x:main"`. Leave out when the tap installs a console script (normal case). | `"tap_x:main"` |
+| `python_path` | optional | Python interpreter to use for this tap. | Relative to the tap repository, or absolute. Default: `venv\Scripts\python.exe`, `venv/bin/python`, `.venv\Scripts\python.exe`, `.venv/bin/python` (first that exists). None found -> `SKIPPED_ENVIRONMENT`. | `".venv/Scripts/python.exe"` |
+| `extra_env` | optional | Extra environment variables for the tap processes (readiness check, discovery, work units). | Object `{"NAME": "value"}` (string values). | `{"PYTHONPATH": "C:\\libs\\shared"}` |
+
+#### Checks, enabling and identity
+
+| Field | Required | Meaning / controls | Values and impact | Example |
+|---|---|---|---|---|
+| `enabled` | optional | Whether the tap may be benchmarked. | `true` (default) / `false`. `false` -> reported as `SKIPPED` ("tap disabled in registry") even if requested with `--taps`. | `false` |
+| `known_invalid_config`, `skip_reason` | optional | Mark a tap whose configuration is known to be broken, and say why. | `known_invalid_config` true/false (default false); `skip_reason` free text. When true the tap is `SKIPPED_INVALID_CONFIG` with `skip_reason` shown in the report; nothing is executed. Set it back to false (and `enabled` to true) once fixed. | `"known_invalid_config": true, "skip_reason": "catalog is empty"` |
+| `required_config_keys` | optional | Keys that must be present **and** non-empty in the tap's config file. | List of strings, default `[]`. A missing/empty key -> `SKIPPED_INVALID_CONFIG` ("config missing required keys: ..."), checked offline before any API call. Do not list keys the tap does not need. | `["api_key", "subdomain", "start_date"]` |
+| `aliases` | optional | Other names accepted for this tap on the command line and in `benchmark_config.json`. | List of strings, default `[]`. (The short form `jira` for `tap-jira` needs no alias.) | `["tap-sap-success-factor"]` |
+| `extra_secret_files` | optional | Additional JSON files whose secrets must be hidden from logs and reports. Values under keys that look secret (pass, secret, token, key, credential, assertion, signature, private) are removed from every log/report, in addition to the values from `config_path`. | List of paths (relative to the tap repository); missing files are ignored. | `["tmp/configs/config_extra.json"]` |
+
+#### How streams are turned into work units
+
+A **work unit** is what one worker runs in one process: a stream plus the child streams its extraction emits. The number of work units is the highest number of workers that can be busy at once.
+
+| Field | Required | Meaning / controls | Values and impact | Example |
+|---|---|---|---|---|
+| `parent_metadata_keys` | optional | Catalog metadata keys that name a stream's parent. | List of strings, default `["parent-tap-stream-id", "parent-stream"]`. A stream whose root metadata has one of these keys stays in the same work unit as its parent (its records come from the parent's extraction). Change only if the tap uses another key. | `["parent-stream"]` |
+| `independent_streams` | optional | Catalog child streams that the tap does **not** emit through the parent. | List of stream ids, default `[]`. These are scheduled as their own work unit instead of being attached to the parent. | `["email_activities"]` |
+| `streams_per_task` | optional | How many streams one process runs one after the other. | Integer >= 1, default 1. > 1 saves process start-up time for taps where start-up is costly (SAP: 10). Only streams **without** a record limit are batched; a stream with a record limit always gets its own process. A batch counts as ONE work unit, so fewer workers can be busy at once. | `10` |
+| `stream_include` / `stream_exclude` | optional | Restrict which selected streams are benchmarked. | Lists of stream ids, default `[]`. Include = only work units containing one of these streams; exclude = skip work units containing any of these. Skipped streams are reported as "not scheduled" (filtered) and the run is marked SAMPLED. | `["audit_log"]` |
+| `config_overrides` | optional | Benchmark-only changes to the tap's config. The values are merged into a **temporary copy** of `config_path` (`results/.../artifacts/_config.json`) used by the work units; the copy is deleted after the tap's runs; the original is never touched. Discovery still uses the original file. | Object `{"key": value}`, default `{}`. | `{"bicc_force_full_sync": true}` |
+
+#### Documentation fields (shown in the reports, no effect on execution)
+
+| Field | Meaning | Example |
+|---|---|---|
+| `rate_limit_info` | The documented API rate limit. Free text, default `UNKNOWN` - keep it unless you know it. Headers the benchmark detects at run time are added in the report. | `"5 requests/second per account (vendor docs)"` |
+| `isolation_findings` | What you learned reading the tap's code about sharing and parallel safety. List of sentences, shown in the technical details of the tap report. | `["sync() loops over selected streams sharing one client and one state dict.", "429 is retried with backoff (max_tries=5); there is no client-side limiter."]` |
+| `notes` | Free text added to the notes of the tap report (cost warnings, special behaviour). | `"No catalog: discovered at benchmark time."` |
+| `output_path` | Where the tap's own sync command writes its output (informational). Accepted but not used: benchmark output always goes to `results/`. | `"tmp/outputs/output.json"` |
+
+#### What happens when something is wrong (status shown in the report)
+
+| Status | When |
+|---|---|
+| `SKIPPED_INVALID_CONFIG` | repository/config/command/catalog missing or unusable, required config key missing, `known_invalid_config`, unknown adapter, discovery failed |
+| `SKIPPED` | `enabled` is false, or the catalog has no selected streams |
+| `SKIPPED_ENVIRONMENT` | no virtualenv Python, or the tap cannot be started with it (readiness probe, which makes no API call), or the environment broke during the run |
+
+A skipped tap still gets a folder and a report that explains why. It is **not** a verdict about parallelism.
+
+### Benchmark settings (`configs/benchmark_config.json`)
+
+The default file is `configs/benchmark_config.json` (used when `--config` is not given; if it does not exist the built-in defaults are used). Use `--config <path>` for another file, for example one per tap
+(`configs/config_tap_<name>/benchmark_config.json`, copied from `configs/config_tap_sample/`). A `--config` path that does not exist is an error.
+
+One file, **two sections** (recommended layout; the older flat layout without sections still works):
+
+```json
+{
+  "tap_specific": {
+    "tap": "tap-sample",
+    "streams": [],
+    "tap_streams": {},
+    "tap_record_limits": {},
+    "stream_record_limits": {},
+    "tap_max_streams": {}
+  },
+  "common": {
+    "execution_mode": "full_catalog",
+    "iterations": 1,
+    "workers": [1, 2, 4, 6, 8, 10],
+    "results_dir": "results",
+    "logs_dir": "logs",
+    "log_level": "INFO",
+    "timeout_seconds": 1800
+  }
+}
+```
+
+- **Section A `tap_specific`** (top) holds what differs from tap to tap; **section B `common`** (below) holds what stays the same. The two sections are only a way to group keys: the keys of both (and any key outside them) are merged. A key given twice is an error.
+- Switching to another tap normally means changing section A only (`tap`, limits). `tap` is a shorter spelling of `enabled_taps` (a name or a list of names).
+- Every field is **optional**; missing fields use the default shown. An **unknown key is rejected** with a message listing the valid keys, so a typo cannot silently do nothing.
+- Keys starting with `_` (e.g. `_comment`) are ignored, also inside the sections.
+- Tap names used as keys (`tap_record_limits`, `stream_record_limits`, `tap_max_streams`, `tap_streams`) may be the registry name or an alias.
+- Invalid values stop the run with exit code 2 before anything is created. Where each value came from (default / config-file / cli) is saved in `results/<run>/execution_summary.json` and `config_used.json`.
+
+#### Which streams run, and how
+
+| Field (CLI) | Default | Meaning and values | Example |
+|---|---|---|---|
+| `execution_mode` (`--execution-mode`) | `"full_catalog"` | How the streams of the catalog are executed. `full_catalog`: for every worker count N all selected streams run together. `stream_by_stream`: every selected stream is benchmarked **alone**, the whole worker-count sweep against only that stream, in its own folder with its own logs, errors, stream results and reports (a stream plus the child streams it emits is one unit). `both`: the full catalog first, then every stream alone (needed for the "full catalog vs individual streams" comparison). In `stream_by_stream` mode there is one work unit per execution, so worker counts above 1 cannot add concurrency and the verdict is `N/A`. | `"stream_by_stream"` |
+| `streams` (`--streams a b c`) | `[]` (= all selected) | Explicit list of streams to benchmark; applies to every tap that runs. Exactly the listed streams are selected for this benchmark: a stream unselected in the tap's catalog is selected anyway, every other stream is not run. A listed child stream adds its parent. The tap's catalog file is never changed. An unknown name stops that tap (`SKIPPED_INVALID_CONFIG`, the message lists the catalog's streams) before any API call. Works with every execution mode. | `["projects", "users", "issues"]` |
+| `tap_streams` | `{}` | The same per tap: `{"tap-name": ["stream", ...]}`. Wins over `streams` for that tap. | `{"tap-jira": ["projects", "users"]}` |
+| `iterations` (`--iterations N`) | `1` | How many times every execution is repeated (integer >= 1). Each repetition is its own execution with its own folder (suffix `__iter<k>`) and logs; the consolidated report shows medians and a run-to-run variation table. Use it when timing is inconsistent (the report flags this as PROVISIONAL). | `3` |
+
+#### What to run
+
+| Field (CLI) | Default | Meaning and values | Example |
+|---|---|---|---|
+| `workers` (`--workers 1 2 4`) | `[1, 2, 3, 4]` | The worker counts to test; each count is one complete run of the tap. Non-empty list of integers >= 1; order and duplicates do not matter. **1 is always added** and always runs first (the baseline). Counts above the number of work units add no concurrency (the report says so). | `[1, 2, 4, 8]` |
+| `enabled_taps` (`--taps` / `--tap`) | `[]` (= all taps of the registry) | Taps to benchmark when `--taps` is not given: names, aliases or short names. Registered taps that are not listed appear in the report as `SKIPPED` ("not enabled for this run"). A name that is not in the registry stops the run (exit code 2). | `["tap-jira"]` |
+
+#### Limiting the cost (record limits and stream sampling)
+
+| Field (CLI) | Default | Meaning and values | Example |
+|---|---|---|---|
+| `default_record_limit` / `record_limit` (`--record-limit N`, `--no-record-limit`) | `null` (unlimited) | Stop every stream of every tap after N records (integer >= 1 or null). A stream stopped this way is `COMPLETED_WITH_LIMIT` (not a failure). The tap process is stopped in the very write that emits the Nth record, so no further API page is requested. The same limits apply to every worker count so runs stay comparable; results are then not full-sync durations. Streams with a limit are never batched (`streams_per_task`). | `500` |
+| `tap_record_limits` (`--tap-record-limit tap=N`) | `{}` | Record limit per tap: `{"tap-name": N}`. | `{"tap-chargify": 300}` |
+| `stream_record_limits` (`--stream-record-limit tap:stream=N`) | `{}` | Record limit per stream: `{"tap-name": {"stream": N}}`. | `{"tap-jira": {"issues": 1000}}` |
+| `max_streams` (`--max-streams N`, `--all-streams`) | `null` (all) | Benchmark only the **first N work units** of every tap (cheaper, marked SAMPLED). Use when each stream costs a fixed time regardless of its records (Oracle Fusion ~29 s per stream). The same first N units are used for every worker count; use at least as many units as your largest worker count. `--all-streams` ignores `max_streams` / `tap_max_streams` from the file. | `6` |
+| `tap_max_streams` (`--tap-max-streams tap=N`) | `{}` | The same per tap. | `{"tap-oracle-fusion": 8}` |
+
+Which **record limit** wins (highest first): `--stream-record-limit`, `--tap-record-limit`, `--record-limit` / `--no-record-limit`, `stream_record_limits`, `tap_record_limits`, `default_record_limit`, unlimited. `--dry-run` prints each stream's limit and where it came from.
+Which **sample size** wins (highest first): `--tap-max-streams`, `--all-streams` / `--max-streams`, `tap_max_streams`, `max_streams`, all work units.
+
+#### Time limits and failure handling
+
+| Field (CLI) | Default | Meaning and values | Example |
+|---|---|---|---|
+| `timeout_seconds` (`--timeout`) | `1800` | Time budget of ONE worker-count run (all its work units); also the time limit of a discovery run. Integer >= 1. When used up, units not yet started are SKIPPED and the run is marked incomplete (PARTIAL / TIMED_OUT) and is not compared like-for-like. Keep it above the sequential duration (the 1-worker run is the slowest). | `3600` |
+| `stream_timeout_seconds` (`--stream-timeout`) | `null` (= `timeout_seconds`) | Time limit of one work unit (one tap process). A process that runs longer is killed and the unit is TIMED_OUT; its streams count as failed. The limit applied is the smaller of this value and the time left in the run budget. | `900` |
+| `continue_on_stream_failure` (`--stop-on-failure` sets false) | `true` | Keep scheduling other streams after one stream failed. `false` stops starting new streams after the first failure (the run is then incomplete). | `true` |
+| `stop_on_unstable_run` (`--stop-on-unstable`) | `false` | Do not try higher worker counts after a run that had more failed streams than the baseline or any HTTP 429. Saves API calls, but higher counts then have no result. | `false` |
+| `baseline_fail_fast` | `3` | Stop the 1-worker run if this many work units have finished and NONE succeeded (integer >= 1). Avoids repeating the same failure for every stream (wrong credentials, wrong environment); the verdict is then INCONCLUSIVE and the parallel counts are not run. | `3` |
+| `check_environment` (`--skip-env-check`) | `true` | Run a readiness probe (can the tap's interpreter load the tap? no API call) before benchmarking. Must be a real boolean. `false` skips the probe; a broken environment is then found only while running. | `true` |
+
+#### Output handling
+
+| Field (CLI) | Default | Meaning and values |
+|---|---|---|
+| `merge_output` (`--no-merge`) | `true` | Merge the per-stream Singer outputs of a run into one file (`results/.../artifacts/workers_N/_output_workers_N.jsonl`) and check it is valid and consistent (part of the safety checks). |
+| `keep_unit_outputs` (`--keep-unit-outputs`) | `false` | Keep the per-work-unit output files after a successful merge (they can be large). |
+| `native_baseline` (`--native-baseline`) | `false` | Also run the tap's own unmodified single-process sync once, as an extra reference row (mode `native_sequential`). Adds one more full extraction; skipped (with a note) when any record limit applies. It aborts at the first failing stream, unlike the pool. |
+| `log_level` (`--log-level`) | `"INFO"` | Level of the benchmark's run logs (`logs_<tap>/workers_N.log` and the console): `DEBUG`, `INFO`, `WARNING`, `ERROR`. |
+| `results_dir` / `logs_dir` (`--results-dir`, `--logs-dir`) | `<framework>/results`, `<framework>/logs` | Where run folders and raw logs are created. In the config file a relative path is relative to the `parallelism-benchmark` folder; on the command line it is relative to where you run it. |
+| `registry_path` (`--registry`) | `<framework>/configs/tap_registry.json` | Which tap registry to read (useful for a registry that lists a single tap, such as `configs/config_tap_sample/tap_registry.json`). Relative to where you run the command. |
+
+#### Scheduling and decision thresholds
+
+| Field (CLI) | Default | Meaning and values |
+|---|---|---|
+| `schedule_order` (`--schedule catalog\|longest-first`) | `"longest_first"` | Order in which work units are handed to workers in parallel runs. `longest_first`: units that took longest in the 1-worker run start first, so one slow stream cannot start last and dominate the result. `catalog`: catalog order. The 1-worker run always uses catalog order. |
+| `max_429_ratio` | `0.10` | Largest share (0 to 1) of a run's requests that may be HTTP 429 before the worker count is declared unsafe. An occasional 429 that the tap's own retries recovered does **not** make a count unsafe; more than this share, a stream that failed from throttling, or a retry that was given up does. |
+| `record_tolerance_pct` | `2.0` | Allowed difference (percent, >= 0) between a run's per-stream record counts and the 1-worker run (live data changes between runs). The slack is `max(2 records, expected x pct / 100)`. A larger shortfall fails the data-consistency check (the count is then not "safe") and is shown as `DIFF` in "same data as baseline". |
+| `recommendation_min_speedup` | `1.2` | Speedup (>= 1) below which a recommended count only gets a warning ("below the worthwhile-gain threshold"). Does not change which count is recommended. The recommendation rule is fixed: among safe counts that never met a rate limit, the **smallest** count that reaches at least 95% of the best speedup; if the best safe speedup is 1.05x or less, 1 worker is recommended. |
+
+### Command-line options
+
+`python benchmark.py --help` shows them too. Precedence: command line > config file > built-in default.
+
+| Option | Sets |
+|---|---|
+| `--config PATH` | `benchmark_config.json` to use (default `configs/benchmark_config.json`) |
+| `--registry PATH` | `tap_registry.json` to use (default `configs/tap_registry.json`) |
+| `--workers N [N ...]` | worker counts (1 is always added) |
+| `--taps` / `--tap NAME [...]` | taps to run (registry name, alias or short name) |
+| `--execution-mode MODE` | `full_catalog` (default) \| `stream_by_stream` \| `both` |
+| `--streams STREAM [...]` | explicit stream list (overrides `streams` / `tap_streams` of the file) |
+| `--iterations N` | repeat every execution N times, each in its own folder |
+| `--record-limit N` / `--no-record-limit` | uniform per-stream record limit (overrides all limits in the file) / ignore all record limits from the file |
+| `--tap-record-limit TAP=N` | per-tap record limit (repeatable) |
+| `--stream-record-limit TAP:STREAM=N` | per-stream record limit (repeatable, highest precedence) |
+| `--timeout SECONDS` / `--stream-timeout SECONDS` | `timeout_seconds` / `stream_timeout_seconds` |
+| `--stop-on-failure` / `--stop-on-unstable` | `continue_on_stream_failure = false` / `stop_on_unstable_run = true` |
+| `--no-merge` / `--keep-unit-outputs` / `--native-baseline` | `merge_output = false` / `keep_unit_outputs = true` / `native_baseline = true` |
+| `--max-streams N` / `--tap-max-streams TAP=N` / `--all-streams` | sample the first N work units of every tap / per tap (repeatable) / ignore the sample settings of the file |
+| `--skip-env-check` | `check_environment = false` |
+| `--results-dir PATH` / `--logs-dir PATH` / `--log-level LEVEL` | `results_dir` / `logs_dir` / `log_level` |
+| `--schedule catalog\|longest-first` | `schedule_order` |
+| `--dry-run` | validate, run the readiness probe, print the plan and cost; execute nothing |
+| `--run-id ID` | name of the results folder (default: timestamp; an existing folder is never reused) |
+| `--list-taps` | list the registry taps and exit |
+
+Worked example - benchmark a new tap `tap-new` cheaply, then fully:
+
+```bash
+python benchmark.py --dry-run --tap new
+python benchmark.py --tap new --workers 1 2 4 --record-limit 200
+python benchmark.py --tap new --workers 1 2 4 6 8 10
+```
+
+Then open `results/<run_id>/tap-new/parallelism_report.txt` (section 1: the recommended worker count).
 
 ---
 

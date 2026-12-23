@@ -1,0 +1,32 @@
+{
+  "_comment": "TEMPLATE registry with one example tap. To register your tap permanently, copy the 'tap-sample' entry into configs/tap_registry.json (inside \"taps\") and edit it; or keep your own copy of this file and pass --registry. Only \"taps\" is read; keys starting with '_' are ignored. Unknown field names are rejected. Every field is explained in README.md (section 'Configuration reference').",
+  "taps": {
+    "tap-sample": {
+      "_comment": "A relative repo_path is resolved from the folder that contains parallelism-benchmark/; every other path is relative to the tap repository.",
+
+      "repo_path": "tap-sample",
+      "aliases": ["sample"],
+      "enabled": true,
+      "adapter": "process_isolation",
+
+      "config_path": "tmp/configs/config.json",
+      "sync_command_path": "tmp/commands/sync_run_command.txt",
+      "discovery_command_path": "tmp/commands/discovery_run_command.txt",
+      "catalog_path": "tmp/catalogs/catalog.json",
+      "catalog_strategy": "preserve_existing",
+      "_catalog_strategy": "Use \"discover_if_missing\" when the tap has no catalog yet (then discovery_command_path is required).",
+
+      "required_config_keys": ["api_key", "start_date"],
+
+      "independent_streams": [],
+      "streams_per_task": 1,
+      "config_overrides": {},
+
+      "rate_limit_info": "UNKNOWN",
+      "isolation_findings": [
+        "Describe what you learned reading the tap: how sync() loops over streams, what is shared (client, session, state), which streams are children emitted by a parent, what the tap's own rate limiter does."
+      ],
+      "notes": "Free text shown in the tap report."
+    }
+  }
+}

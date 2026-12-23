@@ -1,24 +1,14 @@
 {
-  "_comment": "Default benchmark configuration (used when --config is not given). Two sections: tap_specific (differs between taps) on top, common (same for every tap) below. Command-line options override this file. Every field is explained in configs/config_guide.txt.",
+  "_comment": "Default benchmark configuration (used when --config is not given). Two sections: tap_specific (differs between taps) on top, common (same for every tap) below. Command-line options override this file. Every field is explained in README.md (Configuration reference).",
 
   "tap_specific": {
     "_comment": "SECTION A - settings that differ from tap to tap.",
-    "enabled_taps": [
-      "tap-jira",
-      "tap-oracle-fusion",
-      "tap-sap-success-factor",
-      "tap-activecampaign",
-      "tap-chargify"
-    ],
+    "enabled_taps": ["tap-sample"],
     "streams": [],
     "tap_streams": {},
-    "tap_record_limits": {
-      "tap-oracle-fusion": 200
-    },
+    "tap_record_limits": { "tap-sample": 300 },
     "stream_record_limits": {},
-    "tap_max_streams": {
-      "tap-oracle-fusion": 8
-    }
+    "tap_max_streams": {}
   },
 
   "common": {
